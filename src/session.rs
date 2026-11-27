@@ -1119,19 +1119,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn follow_scrolls_on_an_idle_poll_but_discards_modal_frames() -> Result<(), Box<dyn Error>> {
-        use crate::app::Direction;
-        use ratatui::{Terminal, backend::TestBackend};
+    fn start_follow(
+        scratch: &Scratch,
+        source: &Path,
+        session: &Rc<RefCell<Session>>,
+    ) -> Result<(Runtime, impl Fn(usize) -> io::Result<()> + use<>), Box<dyn Error>> {
         use std::{
             io::Write,
             net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
         };
 
-        let scratch = Scratch::new()?;
-        let source = scratch.0.join("source.md");
-        let markup: String = (1..=30).map(|i| format!("item {i}\n\n")).collect();
-        fs::write(&source, &markup)?;
         let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = reserved.local_addr()?;
         let init = scratch.init(&format!(
@@ -1148,15 +1145,38 @@ mod tests {
             address.port(),
             include_str!("../plugins/follow.lua")
         ))?;
-        let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
         drop(reserved);
         let (runtime, error) = Runtime::load_from(session.clone(), Some(init));
         assert_eq!(error, None);
-        let send = |line: usize| -> io::Result<()> {
+        let source = source.to_path_buf();
+        let send = move |line: usize| -> io::Result<()> {
             let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+            stream.set_write_timeout(Some(Duration::from_secs(1)))?;
             writeln!(stream, "w1:t1\t{line}\t{}", source.display())?;
             stream.shutdown(Shutdown::Write)
         };
+        Ok((runtime, send))
+    }
+
+    fn wait_for_follow_redraw(session: &RefCell<Session>, runtime: &Runtime) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !poll_net(session, runtime, Instant::now(), true) {
+            assert!(Instant::now() < deadline, "follow did not request a redraw");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn follow_scrolls_on_an_idle_poll_but_discards_modal_frames() -> Result<(), Box<dyn Error>> {
+        use crate::app::Direction;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let scratch = Scratch::new()?;
+        let source = scratch.0.join("source.md");
+        let markup: String = (1..=30).map(|i| format!("item {i}\n\n")).collect();
+        fs::write(&source, &markup)?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
+        let (runtime, send) = start_follow(&scratch, &source, &session)?;
         let id = session.borrow().app.document_id();
         let prepared = session.borrow_mut().display();
         let layout = Layout::at_width(&prepared.document, 30);
@@ -1189,11 +1209,7 @@ mod tests {
         assert_eq!(session.borrow().app.top_row(), 0);
 
         send(20)?;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !poll_net(&session, &runtime, Instant::now(), true) {
-            assert!(Instant::now() < deadline, "follow did not request a redraw");
-            std::thread::yield_now();
-        }
+        wait_for_follow_redraw(&session, &runtime);
         draw(&mut terminal)?;
         assert!(session.borrow().app.top_row() > 0);
         assert_eq!(session.borrow().app.document_id(), id);
@@ -1203,6 +1219,56 @@ mod tests {
             .app
             .apply(Action::JumpBack, &layout, "");
         assert_eq!(session.borrow().app.document_id(), id);
+        Ok(())
+    }
+
+    #[test]
+    fn follow_centers_different_rows_of_a_mermaid_image() -> Result<(), Box<dyn Error>> {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let scratch = Scratch::new()?;
+        let source = scratch.0.join("diagram.md");
+        // Leave enough rows on either side for both positions to be centered.
+        let padding = "Paragraph\n\n".repeat(12);
+        let markup = format!("{padding}```mermaid\nflowchart TD\n A --> B\n```\n\n{padding}");
+        fs::write(&source, &markup)?;
+        let opening = padding.lines().count() + 1;
+        let closing = opening + 3;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
+        let (runtime, send) = start_follow(&scratch, &source, &session)?;
+        let document = TuiMarkdown.render_with_diagrams(
+            &markup,
+            30,
+            &TuiMarkdown.resources(&markup),
+            &[(0, Some(0))],
+        );
+        let images = [Some(image::DynamicImage::new_rgb8(10, 140))];
+        let layout = Layout::with_images(
+            &document,
+            30,
+            &images,
+            ImageMode::Kitty {
+                cell_width: 10,
+                cell_height: 20,
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(30, 10))?;
+        let mut draw = || {
+            terminal
+                .draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))
+                .map(|_| ())
+        };
+        draw()?;
+        send(opening)?;
+        wait_for_follow_redraw(&session, &runtime);
+        draw()?;
+        let first_top = session.borrow().app.top_row();
+        assert!(first_top > 0, "following the opening fence did not scroll");
+
+        send(closing)?;
+        wait_for_follow_redraw(&session, &runtime);
+        draw()?;
+        assert_eq!(session.borrow().app.top_row(), first_top + 6);
         Ok(())
     }
 

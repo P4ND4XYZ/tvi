@@ -16,7 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::images::PlacedImage;
 use crate::{
     app::{ViewAnchor, ViewRows},
-    markdown::{RenderedMarkdown, SourcePosition},
+    markdown::{DiagramSource, RenderedMarkdown, SourcePosition},
     terminal::ImageMode,
 };
 
@@ -54,6 +54,7 @@ pub struct Layout<'a> {
     search_len: usize,
     reflowed: Vec<(Range<usize>, Range<usize>)>,
     source_positions: &'a [Option<SourcePosition>],
+    diagram_sources: &'a [DiagramSource],
     logical_rows: Vec<usize>,
     images: Vec<PlacedImage>,
     pdf_raster: Option<pdf_zoom::Raster>,
@@ -80,6 +81,7 @@ impl Layout<'static> {
             search_len: 0,
             reflowed: Vec::new(),
             source_positions: &[],
+            diagram_sources: &[],
             logical_rows: Vec::new(),
             images: Vec::new(),
             pdf_raster: None,
@@ -175,6 +177,7 @@ impl<'a> Layout<'a> {
             search_len: document.search_text().len(),
             reflowed: Vec::new(),
             source_positions: &document.source_positions,
+            diagram_sources: &document.diagram_sources,
             logical_rows: Vec::with_capacity(original.lines.len() + 1),
             images: Vec::new(),
             pdf_raster: None,
@@ -256,6 +259,9 @@ impl<'a> Layout<'a> {
         }
         let last = self.source_positions.len().checked_sub(1)?;
         let line = line.min(last);
+        if let Some(row) = self.row_in_diagram(line) {
+            return Some(row);
+        }
         if let Some(position) = self.source_positions[line..].iter().flatten().next() {
             let start = self.logical_rows[position.line];
             let end = self.logical_rows[position.line + 1];
@@ -279,6 +285,28 @@ impl<'a> Layout<'a> {
             .flatten()
             .next()
             .map(|position| self.logical_rows[position.line + 1] - 1)
+    }
+
+    fn row_in_diagram(&self, line: usize) -> Option<usize> {
+        let index = self
+            .diagram_sources
+            .partition_point(|diagram| *diagram.source_lines.end() < line);
+        let diagram = self.diagram_sources.get(index)?;
+        if !diagram.source_lines.contains(&line) {
+            return None;
+        }
+        let first_row = self.logical_rows[diagram.logical_line];
+        // A logical marker may still exist when image placement is unavailable.
+        let image = self
+            .images
+            .binary_search_by_key(&first_row, |image| image.rows.start)
+            .ok()?;
+        let rows = &self.images[image].rows;
+        let first_line = *diagram.source_lines.start();
+        let source_span = (*diagram.source_lines.end() - first_line).max(1);
+        let image_span = rows.len() - 1;
+        let offset = (line - first_line) as u128 * image_span as u128 / source_span as u128;
+        Some(first_row + offset as usize)
     }
 
     pub fn transmitted_ids(&self) -> impl Iterator<Item = u32> + '_ {
@@ -725,21 +753,30 @@ mod tests {
         let source = "Before\n\n```mermaid\r\nflowchart TD\r\n A --> B\r\n```\n\nAfter\n";
         let resources = TuiMarkdown.resources(source);
         let diagram = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, Some(0))]);
-        let images = [Some(image::DynamicImage::new_rgb8(10, 60))];
-        let layout = Layout::with_images(
-            &diagram,
-            40,
-            &images,
-            ImageMode::Kitty {
-                cell_width: 10,
-                cell_height: 20,
-            },
-        );
-        assert_eq!(layout.images.len(), 1);
-        assert_eq!(layout.images[0].rows, 2..5);
-        for line in 2..=5 {
-            assert_eq!(layout.row_for_source_line(line), Some(2));
+        let kitty = ImageMode::Kitty {
+            cell_width: 10,
+            cell_height: 20,
+        };
+        for (height, rows, expected) in [
+            (140, 2..9, [2, 4, 6, 8]),
+            (100, 2..7, [2, 3, 4, 6]),
+            (20, 2..3, [2, 2, 2, 2]),
+        ] {
+            let images = [Some(image::DynamicImage::new_rgb8(10, height))];
+            let layout = Layout::with_images(&diagram, 40, &images, kitty);
+            assert_eq!(layout.images.len(), 1);
+            assert_eq!(layout.images[0].rows, rows);
+            assert_eq!(
+                [2, 3, 4, 5].map(|line| layout.row_for_source_line(line)),
+                expected.map(Some)
+            );
+            assert_eq!(layout.row_for_source_line(1), Some(2));
         }
+        let without_raster = Layout::with_images(&diagram, 40, &[None], kitty);
+        assert_eq!(
+            [2, 3, 4, 5].map(|line| without_raster.row_for_source_line(line)),
+            [Some(2); 4]
+        );
         let code = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, None)]);
         let layout = Layout::new(&code);
         for line in 2..=5 {

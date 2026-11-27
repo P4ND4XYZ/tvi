@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use ratatui::text::Text;
 
@@ -68,6 +68,8 @@ pub struct RenderedMarkdown {
     pub(crate) tables: Vec<Table>,
     pub(crate) expanded_diagrams: Vec<Range<usize>>,
     pub(crate) source_positions: Vec<Option<SourcePosition>>,
+    // In source order, one entry per diagram image marker.
+    pub(crate) diagram_sources: Vec<DiagramSource>,
     #[cfg(test)]
     width: u16,
 }
@@ -76,6 +78,11 @@ pub struct RenderedMarkdown {
 pub(crate) struct SourcePosition {
     pub line: usize,
     pub byte: usize,
+}
+
+pub(crate) struct DiagramSource {
+    pub source_lines: RangeInclusive<usize>,
+    pub logical_line: usize,
 }
 
 impl RenderedMarkdown {
@@ -102,6 +109,7 @@ impl RenderedMarkdown {
             tables: Vec::new(),
             expanded_diagrams: Vec::new(),
             source_positions: Vec::new(),
+            diagram_sources: Vec::new(),
             #[cfg(test)]
             width: _width,
         }

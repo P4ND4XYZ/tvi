@@ -4,6 +4,7 @@ use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Tag, TagEnd};
 use ratatui::{style::Modifier, text::Text};
 
 use super::{
+    DiagramSource,
     table::BORDER_MARKER,
     tui_markdown::{CODE_CLOSE, CODE_OPEN, DIAGRAM_FENCE, QUOTE, parser},
 };
@@ -13,12 +14,16 @@ use super::{
 // Coordinates are in the normalized logical text, before width-dependent layout.
 type Position = (usize, usize);
 
-pub(super) fn collect(source: &str, text: &Text<'_>) -> Vec<Option<Position>> {
+pub(super) fn collect(
+    source: &str,
+    text: &Text<'_>,
+) -> (Vec<Option<Position>>, Vec<DiagramSource>) {
     let starts: Vec<_> = std::iter::once(0)
         .chain(source.match_indices('\n').map(|(byte, _)| byte + 1))
         .filter(|&byte| byte < source.len())
         .collect();
     let mut positions = vec![None; starts.len()];
+    let mut diagram_sources = Vec::new();
     let mut display = Display::new(text);
     let mut events = parser(source).into_offset_iter();
     let mut links = Vec::new();
@@ -30,7 +35,13 @@ pub(super) fn collect(source: &str, text: &Text<'_>) -> Vec<Option<Position>> {
         let last = source_line(&starts, range.end.saturating_sub(1));
         match event {
             Event::Start(Tag::CodeBlock(kind)) => {
-                display.code_block(kind, range, &mut events, &starts, &mut positions);
+                diagram_sources.extend(display.code_block(
+                    kind,
+                    range,
+                    &mut events,
+                    &starts,
+                    &mut positions,
+                ));
             }
             Event::Start(Tag::Table(_)) => {
                 display.table(&mut events, &starts, &mut positions);
@@ -164,7 +175,7 @@ pub(super) fn collect(source: &str, text: &Text<'_>) -> Vec<Option<Position>> {
             _ => {}
         }
     }
-    positions
+    (positions, diagram_sources)
 }
 
 // Prefer the parser's slice. Escapes and entities make inline destinations
@@ -352,7 +363,7 @@ impl<'a> Display<'a> {
         events: &mut impl Iterator<Item = (Event<'src>, Range<usize>)>,
         starts: &[usize],
         positions: &mut [Option<Position>],
-    ) {
+    ) -> Option<DiagramSource> {
         let first = source_line(starts, range.start);
         let last = source_line(starts, range.end.saturating_sub(1));
         let fence = self.code_fence();
@@ -373,10 +384,14 @@ impl<'a> Display<'a> {
                 _ => {}
             }
         }
-        let Some((open, byte, _)) = fence else { return };
+        let (open, byte, _) = fence?;
         if diagram {
+            // Retain the ordinary marker anchor for the hidden-line fallback.
             positions[first..=last].fill(Some((open, byte)));
-            return;
+            return Some(DiagramSource {
+                source_lines: first..=last,
+                logical_line: open,
+            });
         }
         let fenced = matches!(kind, CodeBlockKind::Fenced(_));
         if fenced {
@@ -397,6 +412,7 @@ impl<'a> Display<'a> {
                 anchor(positions, last, Some((close, 0)));
             }
         }
+        None
     }
 
     fn table<'src>(

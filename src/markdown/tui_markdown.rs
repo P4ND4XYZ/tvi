@@ -64,7 +64,7 @@ impl TuiMarkdown {
             // ライブラリ側のフェンス位置を確認できなければ、元のコードを描画する。
             return self.render_document(markdown, width, resources);
         };
-        let source_positions = super::source_lines::collect(&source, &text);
+        let (source_positions, diagram_sources) = super::source_lines::collect(&source, &text);
         for diagram in &diagram_lines {
             text.lines[diagram.line] = Line::default();
         }
@@ -125,6 +125,7 @@ impl TuiMarkdown {
         owned.alignment = text.alignment;
         let mut document = RenderedMarkdown::new(owned, width);
         document.tables = tables;
+        document.diagram_sources = diagram_sources;
         let mut seen = vec![false; document.line_ranges().len()];
         document.source_positions = source_positions
             .into_iter()
