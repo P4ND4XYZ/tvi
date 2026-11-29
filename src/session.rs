@@ -9,14 +9,14 @@ use std::{
 };
 
 use crossterm::event::{KeyEvent, KeyEventKind};
-use ratatui::layout::Size;
+use ratatui::layout::{Position, Size};
 
 use crate::{
     app::{Action, App, Document, Mode, ViewRows},
     files,
     logging::{self, Level},
     lua::{DocumentInfo, DocumentKind, FileOpen, Host, LuaLink, Runtime},
-    markdown::{MarkdownRenderer, tui_markdown::TuiMarkdown},
+    markdown::{MarkdownRenderer, SourceSpan, tui_markdown::TuiMarkdown},
     pdf::{self as pdf_format, Failure as PdfFailure},
     terminal::{self, CellSizeStatus, ImageMode, Screen},
     ui::{
@@ -45,9 +45,17 @@ struct Session {
     prepared: Option<(u64, Rc<mermaid::PreparedDisplay>)>,
     reload_positions: Option<u64>,
     source_scroll: Option<(u64, usize)>,
+    drawn_cursor: Option<DrawnCursor>,
     pdf: pdf::Jobs,
     pdf_geometry: Result<PdfGeometry, PdfFailure>,
     pdf_normal_height: u16,
+}
+
+struct DrawnCursor {
+    document: u64,
+    epoch: u64,
+    source: SourceSpan,
+    position: Position,
 }
 
 #[derive(Default)]
@@ -86,6 +94,7 @@ impl Session {
             prepared: None,
             reload_positions: None,
             source_scroll: None,
+            drawn_cursor: None,
             pdf: pdf::Jobs::default(),
             pdf_geometry: pdf::geometry(80, image_mode),
             pdf_normal_height: 24,
@@ -189,15 +198,20 @@ impl Session {
             && let Some(row) = layout.row_for_source_line(line)
         {
             self.app.center_row(layout, row);
+            self.app
+                .place_line_cursor(layout.cursor_for_source_line(line));
         }
         let scheme = runtime.colorscheme();
-        ui::draw(
-            frame,
-            &self.app,
-            layout,
-            self.floats.active().is_some(),
-            &scheme,
-        );
+        let float_active = self.floats.active().is_some();
+        self.drawn_cursor = ui::body_cursor(&self.app, body, layout, float_active)
+            .zip(self.app.cursor_source())
+            .map(|(position, source)| DrawnCursor {
+                document: self.app.document_id(),
+                epoch: self.app.display_epoch(),
+                source,
+                position: Position::new(position.x - area.x, position.y - area.y),
+            });
+        ui::draw(frame, &self.app, layout, float_active, &scheme);
         self.floats.draw(frame, body, &scheme);
     }
 
@@ -345,6 +359,24 @@ fn require_regular_file(path: &Path) -> io::Result<()> {
 }
 
 impl Host for RefCell<Session> {
+    fn cursor_position(&self, view: u64) -> Result<Option<Position>, String> {
+        validate_view(view)?;
+        let session = self.borrow();
+        let app = &session.app;
+        Ok(session
+            .drawn_cursor
+            .as_ref()
+            .filter(|cursor| {
+                cursor.document == app.document_id()
+                    && cursor.epoch == app.display_epoch()
+                    && Some(cursor.source) == app.cursor_source()
+                    && matches!(app.mode(), Mode::Normal | Mode::Visual)
+                    && !app.help_open()
+                    && session.floats.active().is_none()
+            })
+            .map(|cursor| cursor.position))
+    }
+
     fn current_view(&self) -> Result<u64, String> {
         Ok(BODY_VIEW)
     }
@@ -728,15 +760,13 @@ fn run_document(
                 },
                 |key| Ok(Some(key)),
             )?;
-            if prepared.is_none()
-                && frame_stale(
-                    screen,
-                    terminal_input,
-                    previous_size,
-                    drawn_size,
-                    image_mode,
-                )?
-            {
+            if frame_stale(
+                screen,
+                terminal_input,
+                previous_size,
+                drawn_size,
+                image_mode,
+            )? {
                 if let Some(key) = key {
                     keys.replay.push_front(key);
                 }
@@ -941,8 +971,13 @@ impl InputQueue {
 
         let dispatch = if let Some(key) = key {
             let app = &session.borrow().app;
-            self.input
-                .dispatch(key, app.mode(), app.help_open(), &runtime.keymap())
+            self.input.dispatch_body(
+                key,
+                app.mode(),
+                app.help_open(),
+                app.document().markdown().is_some(),
+                &runtime.keymap(),
+            )
         } else {
             self.input.expire()
         };
@@ -962,6 +997,23 @@ impl InputQueue {
             }
             InputAction::Lua(mapping) => {
                 if let Err(error) = runtime.run_mapping(mapping) {
+                    recover_lua_error(session, runtime, &error);
+                }
+            }
+            InputAction::VisualLua(mapping) => {
+                let range = {
+                    let state = session.borrow();
+                    state
+                        .app
+                        .visual_source()
+                        .zip(state.app.document().markdown())
+                        .map(|(span, markdown)| markdown.source_coordinates(span))
+                };
+                if let Some(range) = range
+                    && let Err(error) = session
+                        .document_path(BODY_VIEW)
+                        .and_then(|path| runtime.run_visual_mapping(mapping, &path, range))
+                {
                     recover_lua_error(session, runtime, &error);
                 }
             }
@@ -1023,6 +1075,166 @@ mod tests {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
         }
+    }
+
+    #[test]
+    fn visual_lua_observes_source_order_and_the_drawn_cursor() -> Result<(), Box<dyn Error>> {
+        use KeyCode::{Char, Down, Esc, F, Left, Right, Up};
+        use ratatui::{
+            Terminal,
+            backend::{Backend, TestBackend},
+            style::Modifier,
+        };
+        use std::cell::Cell;
+
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("visual.md");
+        let empty = scratch.0.join("empty.md");
+        fs::write(&path, "**太字**x\r\n\r\nnext\r\n\r\nlast")?;
+        fs::write(&empty, "")?;
+        let init = scratch.init(
+            r#"
+            local view = tvi.ui.current_view()
+            local function cursor()
+                local p = view:cursor_position()
+                return p and string.format("%d,%d", p.row, p.col) or "hidden"
+            end
+            tvi.keymap.set("visual", "yy", function(path, r)
+                assert(path == assert(view:document():path()))
+                tvi.ui.notify(string.format("%d:%d-%d:%d @ %s",
+                    r.start_line, r.start_col, r.end_line, r.end_col, cursor()))
+            end)
+            for _, mode in ipairs({"normal", "command", "search"}) do
+                tvi.keymap.set(mode, "<F2>", function(...)
+                    assert(select('#', ...) == 0)
+                    tvi.ui.notify(cursor())
+                end)
+            end
+            tvi.keymap.set("visual", "<F3>", function()
+                view:open_float({
+                    lines = {"overlay"},
+                    on_key = function()
+                        assert(view:cursor_position() == nil)
+                        tvi.ui.notify("float")
+                    end,
+                })
+            end)
+        "#,
+        )?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&path)?)));
+        let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
+        let width = Cell::new(4);
+        let mut terminal = Terminal::new(TestBackend::new(width.get(), 3))?;
+        let mut keys = InputQueue::default();
+        let mut send = |code| {
+            let prepared = session.borrow_mut().display();
+            let layout = Layout::at_width(&prepared.document, width.get());
+            keys.dispatch(
+                Some(KeyEvent::new(code, KeyModifiers::NONE)),
+                &session,
+                &runtime,
+                &layout,
+                prepared.document.search_text(),
+            )
+        };
+        let draw = |terminal: &mut Terminal<TestBackend>| -> Result<(), std::convert::Infallible> {
+            let prepared = session.borrow_mut().display();
+            let layout = Layout::at_width(&prepared.document, width.get());
+            terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
+            Ok(())
+        };
+        let expect_notice =
+            |expected: &str| assert_eq!(session.borrow().app.notice(), Some(expected));
+        let verify = |send: &mut dyn FnMut(KeyCode) -> bool, expected: &str| {
+            assert!(!send(Char('y')));
+            assert!(send(Char('y')));
+            expect_notice(expected);
+            assert_eq!(session.borrow().app.mode(), Mode::Visual);
+        };
+
+        draw(&mut terminal)?;
+        assert!(send(F(2)));
+        expect_notice("1,1");
+        assert!(!send(Char('y')));
+        assert!(!send(Char('y')));
+        expect_notice("1,1");
+        for prompt in [':', '/'] {
+            assert!(send(Char(prompt)));
+            assert!(send(Char('y')));
+            assert!(send(Char('y')));
+            assert!(send(F(2)));
+            expect_notice("hidden");
+            assert_eq!(session.borrow().app.prompt(), "yy");
+            assert!(send(Esc));
+        }
+        assert!(send(Char('v')));
+        draw(&mut terminal)?;
+        verify(&mut send, "1:3-1:6 @ 1,1");
+        assert_eq!(terminal.backend().buffer()[(0, 2)].symbol(), "V");
+        assert!(
+            terminal.backend().buffer()[(0, 0)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(send(Right));
+        draw(&mut terminal)?;
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position()?,
+            Position::new(2, 0)
+        );
+        verify(&mut send, "1:3-1:9 @ 1,3");
+        assert!(send(Char('l')));
+        draw(&mut terminal)?;
+        verify(&mut send, "1:3-1:12 @ 2,1");
+        width.set(8);
+        terminal.backend_mut().resize(width.get(), 3);
+        draw(&mut terminal)?;
+        verify(&mut send, "1:3-1:12 @ 1,5");
+        width.set(4);
+        terminal.backend_mut().resize(width.get(), 3);
+        draw(&mut terminal)?;
+        assert!(send(Down));
+        draw(&mut terminal)?;
+        assert_eq!(session.borrow().app.top_row(), 2);
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position()?,
+            Position::new(0, 1)
+        );
+        verify(&mut send, "1:3-3:2 @ 2,1");
+        assert!(send(Esc));
+        draw(&mut terminal)?;
+        assert_eq!(session.borrow().app.mode(), Mode::Normal);
+        assert!(session.borrow().app.visual_source().is_none());
+        assert!(send(F(2)));
+        expect_notice("2,1");
+
+        assert!(send(Char('v')));
+        assert!(send(Up));
+        assert!(send(Left));
+        assert!(send(Char('h')));
+        draw(&mut terminal)?;
+        verify(&mut send, "1:3-3:2 @ 1,1");
+        assert!(send(F(3)));
+        draw(&mut terminal)?;
+        assert!(send(Char('y')));
+        expect_notice("float");
+        assert!(send(Esc));
+        draw(&mut terminal)?;
+        verify(&mut send, "1:3-3:2 @ 1,1");
+
+        assert!(matches!(
+            session.open_file(BODY_VIEW, &empty)?,
+            FileOpen::Opened
+        ));
+        assert!(session.cursor_position(BODY_VIEW)?.is_none());
+        draw(&mut terminal)?;
+        assert!(send(Char('v')));
+        assert_eq!(session.borrow().app.mode(), Mode::Normal);
+        assert!(session.borrow().app.visual_source().is_none());
+        assert!(send(F(2)));
+        expect_notice("hidden");
+        Ok(())
     }
 
     #[test]
@@ -1346,6 +1558,10 @@ mod tests {
             session.borrow().app.notice()
         );
         assert_eq!(draw(&mut terminal)?, 16);
+        assert_eq!(
+            session.cursor_position(BODY_VIEW)?,
+            Some(Position::new(0, 4))
+        );
         terminal.backend_mut().resize(30, 8);
         assert_eq!(draw(&mut terminal)?, 16);
         terminal.backend_mut().resize(30, 10);
@@ -1370,6 +1586,10 @@ mod tests {
         send(F(4));
         assert!(session.borrow().app.document_path().ends_with("later.md"));
         assert_eq!(draw(&mut terminal)?, 0);
+        assert_eq!(
+            session.cursor_position(BODY_VIEW)?,
+            Some(Position::new(0, 0))
+        );
         Ok(())
     }
 

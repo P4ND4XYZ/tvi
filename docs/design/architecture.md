@@ -4,14 +4,13 @@
 
 ## 対象と前提
 
-[機能仕様](../index.md)のMarkdown・PDF閲覧、3つの動作モード、移動・検索を実現するための構成です。
 UIにはratatui、端末制御にはcrossterm、Markdown描画にはtui-markdownを使用します。
 
 ## 構成と責務
 
 | モジュール | 責務 |
 |---|---|
-| `main` | 起動時の文書読み込みと端末初期化を手配し、`session`を開始 |
+| `main` | 起動引数を確認し、文書形式に応じた起動処理を`session`に委ねる |
 | `app` | モード、閲覧位置、検索状態、終了要求などの状態と状態遷移 |
 | `app::document` | 文書ID・名前・パスと、MarkdownまたはPDFの内容を保持。ファイルI/Oは行わない |
 | `app::search` | 文字列検索、一致位置の管理、次／前の一致の選択 |
@@ -21,41 +20,50 @@ UIにはratatui、端末制御にはcrossterm、Markdown描画にはtui-markdown
 | `ui::layout` | 折り返し、画像の占有行、文書内位置と画面位置の対応 |
 | `ui::images` | ratatui-imageによる画像セルの描画と本文領域への切り詰め |
 | `images` | ローカル画像の読み込み、生成PNGと共通のサイズ・文書予算の検証 |
-| `session` | 本文の表示を準備し、現在の文書のデコード済み画像を管理。イベントループで入力や再読み込みを処理 |
+| `session` | アプリの状態、端末、UI、Luaを組み合わせる。本文表示を準備してデコード済み画像を管理し、イベントループで入力や再読み込みを処理 |
 | `session::watch` | Markdownのファイル変更通知、再読み込みの予約と失敗時の再試行 |
 | `session::mermaid` | Mermaidの非同期変換を管理し、現在の文書に対応する結果だけを反映 |
 | `session::pdf` | PDFを開く操作・ページ送り・検索・ズームの非同期要求を管理し、現在の表示に対応する結果だけを反映 |
 | `pdf` | Windows.Data.Pdfで要求された1ページをメモリ上のPNGに描画し、別経路で検索用のテキストを抽出 |
 | `mermaid` | 変換プロセスの監視、PNGキャッシュ。本文の描画や通知には依存しない |
-| `markdown` | Markdown描画のインターフェースを定義 |
+| `markdown` | Markdown描画のインターフェースと、参照情報・描画結果の型を定義 |
 | `markdown::tui_markdown` | tui-markdownを呼び出すadapter |
+| `lua` | 設定の読み込み、公開APIとコールバックの実行。[Lua連携の設計](lua-integration.md)を参照 |
 | `terminal` | raw mode、代替画面、イベント取得、画像方式の判定、終了時の端末復元 |
 
 `Mode`や`Action`は、最初から個別ファイルへ分割せず、`app`内に置きます。
 
 ## 依存関係
 
-以下の矢印は「依存元 → 依存先」であり、処理順序ではありません。
+矢印は「依存元 → 依存先」であり、処理順序ではありません。実装で直接参照する主なモジュールを示します。
+子モジュールは原則として親にまとめ、Markdown adapterは共通の型と区別して示します。外部ライブラリや診断ログへの依存は省略します。
 
 ```mermaid
 flowchart TD
-    main --> app
-    main --> ui
-    main --> tui_markdown["markdown::tui_markdown"]
-    main --> terminal
+    main --> session
+    main --> pdf
+
+    session --> app
+    session --> ui
+    session --> terminal
+    session --> lua
+    session --> adapter["markdown::tui_markdown"]
+    session --> pdf
+    session --> mermaid
+    session --> images
 
     ui --> app
-    ui --> MarkdownRenderer["markdown::MarkdownRenderer"]
-
-    tui_markdown --> MarkdownRenderer
-    tui_markdown --> tui_markdown_lib["tui-markdown"]
+    ui --> markdown
+    ui -->|配色適用| adapter
+    ui -->|画像表示方式| terminal
+    app -->|参照情報| markdown
+    app -->|ページ・検索結果| pdf
+    adapter --> markdown
+    pdf -->|PNGの検証・デコード| images
 ```
 
-- `app`は`ui`、`terminal`に依存せず、文書にはadapterのライブラリ非依存な参照情報を保持します。
-- `app`はratatui、crossterm、tui-markdownの型を扱いません。
-- `ui`はMarkdownの具象adapterを直接生成・参照しません。
-- `main`が具象adapterを生成し、`ui`へ渡します。
-- ratatuiへの依存は描画系と端末管理に、crosstermへの依存は端末管理とキー入力の解釈に限定します。
+- `app`は`ui`、`terminal`に依存せず、ratatui、crossterm、tui-markdownの型を直接扱いません。文書や検索状態の保持には`markdown`と`pdf`の型を使います。
+- `session`がMarkdown adapterを使って本文の描画データを準備し、`ui`がレイアウトと描画を担当します。`ui`からadapterを直接参照するのは、描画時に配色を適用するためです。
 
 ## Markdown adapter
 
@@ -75,7 +83,7 @@ tui-markdownのAPIを直接使うのは`markdown::tui_markdown`だけです。
 [PDF表示](../features/pdf.md)はWindows専用です。`windows` crateから Windows.Data.Pdf を呼び、現在要求された1ページだけをPNGにします。
 PDFの読み込み、描画、PNGのデコード、表示幅への調整とKitty用のエンコードは、専用スレッド上で行います。
 
-[PDF検索](../features/search.md#pdfの検索対象)では、`pdf-extract` によるファイル読み込み・展開・抽出・照合を別の子プロセスで行います。
+[PDF検索](../features/pdf.md#検索)では、`pdf-extract` によるファイル読み込み・展開・抽出・照合を別の子プロセスで行います。
 一致位置はページ番号とページ内の相対座標で表します。
 回転・切り抜きなどにより描画との対応が取れないページは対象外とし、選択した一致を現在の表示幅で描画できた場合にだけページと検索結果を更新します。
 PDFのハイライトは、本文幅と倍率に合わせた画像に描画用ワーカーが合成してからKitty用に分割します。

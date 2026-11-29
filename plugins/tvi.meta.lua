@@ -1,12 +1,23 @@
 ---@meta _
 
----@alias Tvi.KeymapMode "normal" | "command" | "search"
+---@alias Tvi.KeymapNonVisualMode "normal" | "command" | "search"
+---@alias Tvi.KeymapMode Tvi.KeymapNonVisualMode | "visual"
+
+---@class Tvi.VisualRange
+---@field start_line integer 元ファイル上の開始行（1始まり）。
+---@field start_col integer 元ファイル上の開始列（1始まりのUTF-8バイト位置）。
+---@field end_line integer 元ファイル上の終了行（1始まり）。
+---@field end_col integer 元ファイル上の終了列（1始まりのUTF-8バイト位置、半開の終端）。
+
+---@class Tvi.CursorPosition
+---@field row integer tviの表示領域上端からの1始まりの行。
+---@field col integer tviの表示領域左端からの1始まりの端末セル列。
 
 ---@class Tvi.KeymapOptions
 ---@field desc? string キー一覧に表示する操作の説明。
 
 ---@class Tvi.KeymapApi
----@field set fun(mode: Tvi.KeymapMode, keys: string, callback: fun(), opts?: Tvi.KeymapOptions) モード別にキーを登録します。
+---@field set fun(mode: Tvi.KeymapNonVisualMode, keys: string, callback: fun(), opts?: Tvi.KeymapOptions) | fun(mode: "visual", keys: string, callback: fun(path: string, range: Tvi.VisualRange), opts?: Tvi.KeymapOptions) モード別にキーを登録します。VISUALではUTF-8絶対パスと元ファイル順の選択範囲を渡します。
 
 ---@class Tvi.UiApi
 ---@field current_view fun(): Tvi.View 現在の本文ビューを取得します。
@@ -36,7 +47,7 @@
 ---@field type fun(self: Tvi.MarkdownDocument): "md" 表示形式を返します。
 ---@field links fun(self: Tvi.MarkdownDocument): Tvi.Link[] 対象のリンクを出現順に返します。
 ---@field resolve_link fun(self: Tvi.MarkdownDocument, id: integer): string?, string? リンク先の絶対パス、または nil, err を返します。存在は確認しません。
----@field scroll_to_line fun(self: Tvi.MarkdownDocument, line: integer) 元ファイルの1始まりの行へ本文をスクロールします。
+---@field scroll_to_line fun(self: Tvi.MarkdownDocument, line: integer) 元ファイルの1始まりの行へスクロールし、選べる文字があればカーソルも移します。
 
 ---@class Tvi.PdfDocument: Tvi.Document
 ---@field type fun(self: Tvi.PdfDocument): "pdf" 表示形式を返します。
@@ -45,6 +56,7 @@
 ---@field pan_x fun(self: Tvi.PdfDocument, columns: integer) 表示を指定列数だけ横に移動します。正は右、負は左で、ページの端で止まります。
 
 ---@class Tvi.View: userdata
+---@field cursor_position fun(self: Tvi.View): Tvi.CursorPosition? 本文カーソルの画面位置を返します。非表示ならnilです。
 ---@field document fun(self: Tvi.View): Tvi.MarkdownDocument|Tvi.PdfDocument|nil 表示中の文書を返します。文書を開き直したり、履歴から戻ったりした場合は取り直してください。
 ---@field open_file fun(self: Tvi.View, path: string): boolean, string?, boolean? 絶対パスを開きます。PDFの読み込みを開始した場合は true, nil, true を返します.
 ---@field open_float fun(self: Tvi.View, opts: Tvi.OpenFloatOptions): Tvi.Float フロートを開きます。すでに開いている場合は Lua エラーになります。

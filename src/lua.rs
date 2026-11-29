@@ -8,6 +8,7 @@ use std::{
 use mlua::{
     Error, Function, IntoLuaMulti, Lua, RegistryKey, Table, UserData, UserDataMethods, Value,
 };
+use ratatui::layout::Position;
 
 use crate::{
     colorscheme::Colorscheme,
@@ -44,6 +45,7 @@ pub trait Host {
     fn notify(&self, message: &str);
     fn document(&self, view: u64) -> Result<Option<DocumentInfo>, String>;
     fn document_path(&self, view: u64) -> Result<PathBuf, String>;
+    fn cursor_position(&self, view: u64) -> Result<Option<Position>, String>;
     fn project_root(&self, view: u64, markers: &[String]) -> Result<PathBuf, String>;
     fn links(&self, view: u64) -> Result<Vec<LuaLink>, String>;
     fn resolve_link(&self, view: u64, id: u64) -> Result<PathBuf, String>;
@@ -218,6 +220,7 @@ impl Runtime {
                 move |lua, (mode, keys, callback, opts): (String, String, Function, Option<Table>)| {
                     let mode = match mode.as_str() {
                         "normal" => KeymapMode::Normal,
+                        "visual" => KeymapMode::Visual,
                         "command" => KeymapMode::Command,
                         "search" => KeymapMode::Search,
                         _ => return Err(Error::runtime(format!("unknown keymap mode: {mode}"))),
@@ -284,13 +287,35 @@ impl Runtime {
     }
 
     pub fn run_mapping(&self, id: u64) -> Result<(), String> {
-        self.call_mapping(id).map_err(|error| {
+        self.run_mapping_with(id, None)
+    }
+
+    pub(crate) fn run_visual_mapping(
+        &self,
+        id: u64,
+        path: &Path,
+        range: [(usize, usize); 2],
+    ) -> Result<(), String> {
+        let path = path.to_str().ok_or("document path is not valid UTF-8")?;
+        self.run_mapping_with(id, Some((path, range)))
+    }
+
+    fn run_mapping_with(
+        &self,
+        id: u64,
+        visual: Option<(&str, [(usize, usize); 2])>,
+    ) -> Result<(), String> {
+        self.call_mapping(id, visual).map_err(|error| {
             log_failure("key", "continue", &error, None);
             lua_diagnostic(&error, None)
         })
     }
 
-    fn call_mapping(&self, id: u64) -> mlua::Result<()> {
+    fn call_mapping(
+        &self,
+        id: u64,
+        visual: Option<(&str, [(usize, usize); 2])>,
+    ) -> mlua::Result<()> {
         let callback = {
             let mappings = self.state.mappings.borrow();
             let callback = usize::try_from(id)
@@ -299,7 +324,16 @@ impl Runtime {
                 .ok_or_else(|| Error::runtime("key mapping has expired"))?;
             self.lua.registry_value::<Function>(callback)?
         };
-        callback.call(())
+        if let Some((path, [(start_line, start_col), (end_line, end_col)])) = visual {
+            let range = self.lua.create_table()?;
+            range.set("start_line", start_line)?;
+            range.set("start_col", start_col)?;
+            range.set("end_line", end_line)?;
+            range.set("end_col", end_col)?;
+            callback.call((path, range))
+        } else {
+            callback.call(())
+        }
     }
 
     pub fn run_float_key(&self, view: u64, float: u64, key: PluginKey) -> Result<(), String> {
@@ -433,6 +467,20 @@ impl UserData for ViewHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("document", |lua, view, ()| {
             document_handle::for_view(lua, view)
+        });
+        methods.add_method("cursor_position", |lua, view, ()| {
+            let state = live_state(&view.state)?;
+            let Some(position) = state
+                .host
+                .cursor_position(view.id)
+                .map_err(Error::runtime)?
+            else {
+                return Ok(None);
+            };
+            let cell = lua.create_table()?;
+            cell.set("row", u32::from(position.y) + 1)?;
+            cell.set("col", u32::from(position.x) + 1)?;
+            Ok(Some(cell))
         });
         methods.add_method("open_file", |lua, view, path: mlua::String| {
             let state = live_state(&view.state)?;

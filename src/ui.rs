@@ -14,7 +14,7 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    app::{App, Direction, Mode},
+    app::{App, Direction, Mode, ViewRows},
     colorscheme::{Colorscheme, Group},
     markdown::tui_markdown::apply_colorscheme,
 };
@@ -29,7 +29,11 @@ fn prepare(renderer: &impl MarkdownRenderer, markdown: &str, width: u16) -> Rend
 }
 
 pub fn body_area(area: Rect, mode: Mode) -> Rect {
-    let chrome = if mode == Mode::Normal { 1 } else { 2 };
+    let chrome = if matches!(mode, Mode::Normal | Mode::Visual) {
+        1
+    } else {
+        2
+    };
     Rect {
         height: area.height.saturating_sub(chrome),
         ..area
@@ -71,6 +75,7 @@ pub fn draw(
             body,
         );
         highlight(frame, app, body, layout, scheme);
+        highlight_visual(frame, app, body, layout);
         if !float_active {
             if let Some(pdf) = app.document().as_pdf() {
                 layout.draw_images_at(frame, body, app.top_row(), pdf.center_x());
@@ -98,12 +103,57 @@ pub fn draw(
         if !float_active && width < area.width - 1 {
             frame.set_cursor_position(Position::new(area.x + 1 + width, prompt_y));
         }
+    } else if let Some(position) = body_cursor(app, body, layout, float_active) {
+        frame.set_cursor_position(position);
+    }
+}
+
+pub(crate) fn body_cursor(
+    app: &App,
+    body: Rect,
+    layout: &Layout<'_>,
+    float_active: bool,
+) -> Option<Position> {
+    if body.is_empty()
+        || app.document().markdown().is_none()
+        || float_active
+        || app.help_open()
+        || !matches!(app.mode(), Mode::Normal | Mode::Visual)
+    {
+        return None;
+    }
+    let cell = layout.cursor_grid()?.at_source(app.cursor_source()?)?;
+    let y = u16::try_from(cell.row.checked_sub(app.top_row())?).ok()?;
+    let x = u16::try_from(cell.left).ok()?;
+    (y < body.height && x < body.width).then(|| Position::new(body.x + x, body.y + y))
+}
+
+fn highlight_visual(frame: &mut Frame<'_>, app: &App, body: Rect, layout: &Layout<'_>) {
+    let Some((selection, grid)) = app.visual_source().zip(layout.cursor_grid()) else {
+        return;
+    };
+    let top = app.top_row();
+    let style = Style::new().add_modifier(Modifier::REVERSED);
+    for cell in grid.in_rows(top, top + usize::from(body.height)) {
+        if !selection.intersects(cell.source) {
+            continue;
+        }
+        if let (Ok(row), Ok(left), Ok(right)) = (
+            u16::try_from(cell.row - top),
+            u16::try_from(cell.left),
+            u16::try_from(cell.right),
+        ) {
+            frame.buffer_mut().set_style(
+                Rect::new(body.x + left, body.y + row, right - left, 1),
+                style,
+            );
+        }
     }
 }
 
 fn prompt_prefix(mode: Mode) -> Option<&'static str> {
     match mode {
-        Mode::Normal => None,
+        Mode::Normal | Mode::Visual => None,
         Mode::Command => Some(":"),
         Mode::Search(Direction::Forward) => Some("/"),
         Mode::Search(Direction::Backward) => Some("?"),
@@ -129,6 +179,7 @@ fn status_line(app: &App, len: usize) -> String {
 
     let mode = match app.mode() {
         Mode::Normal => "NORMAL",
+        Mode::Visual => "VISUAL",
         Mode::Command => "COMMAND",
         Mode::Search(_) => "SEARCH",
     };
@@ -212,7 +263,9 @@ fn highlight(
 }
 
 const HELP: &str = "Help (Esc to close)\n\
-    j/↓ k/↑  Line down/up\n\
+    Markdown: h/j/k/l or arrows  Move cursor\n\
+    v  Select characters   Esc  Leave VISUAL\n\
+    PDF: j/↓ k/↑  Scroll line down/up\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\
     n/N  Next/reverse match   :noh / :nohlsearch Hide highlights\n\
@@ -558,9 +611,10 @@ mod tests {
         );
         assert_eq!(terminal.backend().buffer()[(15, 2)].bg, Color::Green);
         assert_eq!(terminal.backend().buffer()[(0, 4)].symbol(), "N");
-        for motion in [Motion::PageDown, Motion::LineDown] {
-            app.apply(Action::Move(motion), locations, text);
-        }
+        app.apply(Action::Move(Motion::PageDown), locations, text);
+        // Put the viewport partway through the image to verify clipping. LineDown
+        // now moves the text cursor, which cannot land on an image row.
+        app.show_top_row(locations, 5);
         paint(&mut terminal, &mut app, false)?;
         assert_eq!(app.top_row(), 5);
         assert!(

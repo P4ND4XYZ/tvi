@@ -326,6 +326,48 @@ mod tests {
     }
 
     #[test]
+    fn native_reload_waits_for_visual_selection_to_end() -> Result<(), Box<dyn Error>> {
+        use crate::ui::layout::Layout;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("visual.md");
+        fs::write(&path, "before")?;
+        let mut session = Session::new(super::super::read_document(&path)?);
+        let mut reload = Reload::default();
+        assert!(!reload.poll(&mut session, Instant::now(), false));
+        let prepared = session.display();
+        let layout = Layout::at_width(&prepared.document, 20);
+        session.app.reflow(&layout, 4);
+        session.apply(
+            Action::StartVisual,
+            &layout,
+            prepared.document.search_text(),
+        );
+        assert_eq!(session.app.mode(), Mode::Visual);
+        let selection = session.app.visual_source().ok_or("no selection")?;
+        let before = session.app.document_id();
+
+        fs::write(&path, "after")?;
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                assert!(!reload.poll(&mut session, Instant::now(), false));
+                reload.pending.is_some_and(|(due, _)| due <= Instant::now())
+            }),
+            "the native watcher never reported the update"
+        );
+        assert_eq!(session.app.document_id(), before);
+        assert_eq!(session.app.visual_source(), Some(selection));
+        assert_eq!(session.app.document().markdown().unwrap().text(), "before");
+
+        session.apply(Action::Cancel, &layout, prepared.document.search_text());
+        assert!(reload.poll(&mut session, Instant::now(), false));
+        assert_eq!(session.app.mode(), Mode::Normal);
+        assert!(session.app.visual_source().is_none());
+        assert_eq!(session.app.document().markdown().unwrap().text(), "after");
+        Ok(())
+    }
+
+    #[test]
     fn reload_keeps_lua_document_active_but_does_not_retarget_link_ids()
     -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;

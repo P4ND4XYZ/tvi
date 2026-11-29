@@ -1,23 +1,25 @@
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Tag, TagEnd};
 use ratatui::{style::Modifier, text::Text};
 
 use super::{
-    DiagramSource,
+    DiagramSource, SourceMap,
+    source_map::{
+        CodeContainers, Position, borrowed_range, map_code, map_destination, map_text,
+        normalized_len,
+    },
     table::BORDER_MARKER,
-    tui_markdown::{CODE_CLOSE, CODE_OPEN, DIAGRAM_FENCE, QUOTE, parser},
+    tui_markdown::{CODE_CLOSE, CODE_OPEN, DIAGRAM_FENCE, GENERATED, IMAGE, LINK, QUOTE, parser},
 };
 
 // tui-markdown does not expose offsets. Match its intact event spans in order,
 // and use the adapter's structural markers for buffered tables and code blocks.
 // Coordinates are in the normalized logical text, before width-dependent layout.
-type Position = (usize, usize);
-
 pub(super) fn collect(
     source: &str,
     text: &Text<'_>,
-) -> (Vec<Option<Position>>, Vec<DiagramSource>) {
+) -> (Vec<Option<Position>>, Vec<DiagramSource>, SourceMap) {
     let starts: Vec<_> = std::iter::once(0)
         .chain(source.match_indices('\n').map(|(byte, _)| byte + 1))
         .filter(|&byte| byte < source.len())
@@ -25,11 +27,14 @@ pub(super) fn collect(
     let mut positions = vec![None; starts.len()];
     let mut diagram_sources = Vec::new();
     let mut display = Display::new(text);
+    let mut map = SourceMap::new(text.lines.len());
     let mut events = parser(source).into_offset_iter();
     let mut links = Vec::new();
     let mut images = Vec::new();
     let mut lists = Vec::<Option<u64>>::new();
     let mut metadata = false;
+    let mut table = None;
+    let mut code_containers = CodeContainers::default();
     while let Some((event, range)) = events.next() {
         let first = source_line(&starts, range.start);
         let last = source_line(&starts, range.end.saturating_sub(1));
@@ -41,26 +46,86 @@ pub(super) fn collect(
                     &mut events,
                     &starts,
                     &mut positions,
+                    source,
+                    &mut map,
                 ));
             }
             Event::Start(Tag::Table(_)) => {
-                display.table(&mut events, &starts, &mut positions);
+                let rows = display.table_rows();
+                let after = display.cursor;
+                table = Some((rows.into_iter(), None::<Range<usize>>, after));
+                display.limit = 0;
             }
-            Event::Text(value) | Event::Html(value) => {
-                for (index, part) in value.lines().enumerate() {
-                    if !part.is_empty() || source[range.clone()].starts_with('\n') {
-                        anchor(
-                            &mut positions,
-                            (first + index).min(last),
-                            display.find(part),
-                        );
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                if let Some((rows, cells, _)) = table.as_mut() {
+                    if let Some(row) = rows.next() {
+                        anchor(&mut positions, first, Some((row, 0)));
+                        *cells = Some(display.line_starts[row]..display.line_starts[row + 1]);
+                    } else {
+                        *cells = None;
                     }
                 }
             }
+            Event::Start(Tag::TableCell) => {
+                if let Some((_, cells, _)) = table.as_mut() {
+                    display.limit = 0;
+                    if let Some(cells) = cells
+                        && let Some((start, end)) = display.next_table_cell(cells)
+                    {
+                        display.cursor = start;
+                        display.limit = end;
+                    }
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some((_, _, after)) = table.take() {
+                    display.cursor = after;
+                    display.limit = display.spans.len();
+                }
+            }
+            Event::Text(value) | Event::Html(value) => {
+                let raw = borrowed_range(source, &value)
+                    .filter(|raw| range.start <= raw.start && raw.end <= range.end)
+                    .unwrap_or_else(|| range.clone());
+                let literal_lines = source[raw.clone()].lines().eq(value.lines());
+                let mut parts = source[raw.clone()].split_inclusive('\n');
+                let mut start = raw.start;
+                for (index, part) in value.lines().enumerate() {
+                    let raw_part = parts.next().unwrap_or_default();
+                    if !part.is_empty() || source[range.clone()].starts_with('\n') {
+                        let position = display.find_content(part, source);
+                        anchor(&mut positions, (first + index).min(last), position);
+                        if let Some((row, byte)) = position {
+                            if literal_lines {
+                                map.literal(row, byte, part, start);
+                            } else if value.as_ref() == part {
+                                map_text(&mut map, row, byte, part, source, raw.clone());
+                            }
+                        }
+                    }
+                    start += raw_part.len();
+                }
+            }
             Event::Code(value) => {
-                if let Some((row, byte)) = display.find(&value) {
+                if let Some((row, byte)) = display.find_content(&value, source) {
                     anchor(&mut positions, first, Some((row, byte)));
-                    if first < last {
+                    let mapped = map_code(
+                        &mut map,
+                        (row, byte),
+                        &value,
+                        source,
+                        range.clone(),
+                        &code_containers,
+                        table.is_some(),
+                    );
+                    if let Some(pieces) = mapped {
+                        for (raw, offset) in pieces {
+                            let line = source_line(&starts, raw);
+                            if line > first {
+                                anchor(&mut positions, line, Some((row, byte + offset)));
+                            }
+                        }
+                    } else if first < last {
                         for (index, offset) in code_continuations(&source[range], &value) {
                             anchor(&mut positions, first + index, Some((row, byte + offset)));
                         }
@@ -73,8 +138,11 @@ pub(super) fn collect(
                     Event::InlineMath(value) => format!("${value}$"),
                     _ => unreachable!(),
                 };
-                if let Some((row, byte)) = display.find(&value) {
+                if let Some((row, byte)) = display.find_content(&value, source) {
                     anchor(&mut positions, first, Some((row, byte)));
+                    if source[range.clone()] == value {
+                        map.literal(row, byte, &value, range.start);
+                    }
                     for (index, (offset, _)) in value.match_indices('\n').enumerate() {
                         let offset = offset + 1;
                         if offset < value.len() && first + index < last {
@@ -88,19 +156,29 @@ pub(super) fn collect(
                 }
             }
             Event::DisplayMath(value) => {
-                for (index, part) in format!("$${value}$$").lines().enumerate() {
-                    anchor(
-                        &mut positions,
-                        (first + index).min(last),
-                        display.find(part),
-                    );
+                let rendered = format!("$${value}$$");
+                let raw = &source[range.clone()];
+                let mut start = range.start;
+                let mut source_parts = raw.split_inclusive('\n');
+                let literal = raw.lines().eq(rendered.lines());
+                for (index, part) in rendered.lines().enumerate() {
+                    let at = display.find_content(part, source);
+                    anchor(&mut positions, (first + index).min(last), at);
+                    if literal && let Some((row, byte)) = at {
+                        map.literal(row, byte, part, start);
+                    }
+                    start += source_parts.next().map_or(0, str::len);
                 }
             }
             Event::FootnoteReference(label) => {
-                anchor(&mut positions, first, display.find(&format!("[{label}]")));
+                let at = display.find(&format!("[{label}]"));
+                anchor(&mut positions, first, at);
+                map_footnote_label(&mut map, at, &label, source, range);
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
-                anchor(&mut positions, first, display.find(&format!("[{label}]: ")));
+                let at = display.find(&format!("[{label}]: "));
+                anchor(&mut positions, first, at);
+                map_footnote_label(&mut map, at, &label, source, range);
             }
             Event::Start(Tag::DefinitionListDefinition) => {
                 anchor(&mut positions, first, display.find(": "));
@@ -112,9 +190,12 @@ pub(super) fn collect(
             }) => links.push((dest_url, link_type)),
             Event::End(TagEnd::Link) => {
                 if let Some((destination, link_type)) = links.pop() {
-                    let prefix = display.consume(" (");
-                    let position = display.consume(&destination);
-                    display.consume(")");
+                    let (prefix, position) = display.link_destination(&destination);
+                    if link_type == LinkType::Inline
+                        && let Some(at) = position
+                    {
+                        map_destination(&mut map, at, &destination, source, range.clone());
+                    }
                     if first == last {
                         anchor(&mut positions, first, prefix);
                     } else if let Some(offset) =
@@ -124,21 +205,34 @@ pub(super) fn collect(
                     }
                 }
             }
-            Event::Start(Tag::Image { dest_url, .. }) => {
+            Event::Start(Tag::Image {
+                dest_url,
+                link_type,
+                ..
+            }) => {
                 anchor(&mut positions, first, display.image_prefix());
-                images.push((dest_url, display.cursor));
+                images.push((dest_url, link_type, display.cursor));
             }
             Event::End(TagEnd::Image) => {
-                if let Some((destination, cursor)) = images.pop()
+                if let Some((destination, link_type, cursor)) = images.pop()
                     && cursor == display.cursor
                     && !destination.is_empty()
                 {
-                    display.find(&destination);
+                    let at = display.find_content(&destination, source);
+                    if link_type == LinkType::Inline
+                        && let Some(at) = at
+                    {
+                        map_destination(&mut map, at, &destination, source, range);
+                    }
                 }
             }
-            Event::Start(Tag::BlockQuote(Some(_))) => {
-                anchor(&mut positions, first, display.alert_header());
+            Event::Start(Tag::BlockQuote(kind)) => {
+                code_containers.push_quote();
+                if kind.is_some() {
+                    anchor(&mut positions, first, display.alert_header());
+                }
             }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => code_containers.pop(),
             Event::Start(Tag::Heading { level, .. }) => {
                 let marker = "#".repeat(level as usize) + " ";
                 anchor(&mut positions, first, display.find(&marker));
@@ -148,6 +242,8 @@ pub(super) fn collect(
                 lists.pop();
             }
             Event::Start(Tag::Item) => {
+                let start = starts[first];
+                code_containers.push_item(first, &source[start..], range.start - start);
                 let marker = if let Some(Some(number)) = lists.last_mut() {
                     let marker = format!("{number}. ");
                     *number += 1;
@@ -175,7 +271,25 @@ pub(super) fn collect(
             _ => {}
         }
     }
-    (positions, diagram_sources)
+    map.finish();
+    (positions, diagram_sources, map)
+}
+
+fn map_footnote_label(
+    map: &mut SourceMap,
+    at: Option<Position>,
+    label: &str,
+    source: &str,
+    range: Range<usize>,
+) {
+    if let Some((row, byte)) = at
+        && source[range.clone()]
+            .strip_prefix("[^")
+            .and_then(|rest| rest.strip_prefix(label))
+            .is_some_and(|rest| rest.starts_with(']'))
+    {
+        map.literal(row, byte + 1, label, range.start + 2);
+    }
 }
 
 // Prefer the parser's slice. Escapes and entities make inline destinations
@@ -246,23 +360,13 @@ fn source_line(starts: &[usize], byte: usize) -> usize {
         .saturating_sub(1)
 }
 
-fn normalized_len(value: &str) -> usize {
-    value
-        .chars()
-        .map(|ch| match ch {
-            '\t' => 4,
-            ch if ch.is_control() => 3,
-            ch => ch.len_utf8(),
-        })
-        .sum()
-}
-
 struct Display<'a> {
     text: &'a Text<'a>,
     spans: Vec<(usize, usize, &'a str)>,
     by_text: HashMap<&'a str, Vec<usize>>,
     line_starts: Vec<usize>,
     cursor: usize,
+    limit: usize,
 }
 
 impl<'a> Display<'a> {
@@ -273,6 +377,7 @@ impl<'a> Display<'a> {
             by_text: HashMap::new(),
             line_starts: Vec::new(),
             cursor: 0,
+            limit: 0,
         };
         for (row, line) in text.lines.iter().enumerate() {
             display.line_starts.push(display.spans.len());
@@ -289,6 +394,7 @@ impl<'a> Display<'a> {
             }
         }
         display.line_starts.push(display.spans.len());
+        display.limit = display.spans.len();
         display
     }
 
@@ -297,6 +403,7 @@ impl<'a> Display<'a> {
         indices
             .get(indices.partition_point(|&index| index < self.cursor))
             .copied()
+            .filter(|&index| index < self.limit)
     }
 
     fn take(&mut self, index: usize) -> (usize, usize, &'a str) {
@@ -309,7 +416,58 @@ impl<'a> Display<'a> {
         Some((row, byte))
     }
 
+    fn find_content(&mut self, value: &str, source: &str) -> Option<Position> {
+        let indices = self.by_text.get(value)?;
+        let index = indices[indices.partition_point(|&i| i < self.cursor)..]
+            .iter()
+            .copied()
+            .take_while(|&i| i < self.limit)
+            .find(|&i| {
+                let span = self.span(i);
+                if span.style.add_modifier.contains(GENERATED) {
+                    return false;
+                }
+                // These borrowed literals are the quote prefix and line-join padding,
+                // not text events. A table-cell slice with that content borrows source.
+                if !matches!(value, ">" | " ") {
+                    return true;
+                }
+                match &span.content {
+                    Cow::Owned(_) => true,
+                    Cow::Borrowed(value) => (value.as_ptr() as usize)
+                        .checked_sub(source.as_ptr() as usize)
+                        .is_some_and(|offset| offset < source.len()),
+                }
+            })?;
+        let (row, byte, _) = self.take(index);
+        Some((row, byte))
+    }
+
+    fn span(&self, index: usize) -> &ratatui::text::Span<'_> {
+        let row = self.spans[index].0;
+        &self.text.lines[row].spans[index - self.line_starts[row]]
+    }
+
+    fn link_destination(&mut self, value: &str) -> (Option<Position>, Option<Position>) {
+        let start = self.cursor;
+        if start + 3 > self.limit
+            || self.spans[start].2 != " ("
+            || self.spans[start + 1].2 != value
+            || self.spans[start + 2].2 != ")"
+            || !self.span(start + 1).style.add_modifier.contains(LINK)
+        {
+            return (None, None);
+        }
+        let (row, byte, _) = self.spans[start];
+        let (destination_row, destination_byte, _) = self.spans[start + 1];
+        self.cursor += 3;
+        (Some((row, byte)), Some((destination_row, destination_byte)))
+    }
+
     fn consume(&mut self, expected: &str) -> Option<Position> {
+        if self.cursor >= self.limit {
+            return None;
+        }
         let &(row, byte, value) = self.spans.get(self.cursor)?;
         if value == expected {
             self.cursor += 1;
@@ -348,10 +506,10 @@ impl<'a> Display<'a> {
     }
 
     fn image_prefix(&mut self) -> Option<(usize, usize)> {
-        let index = [self.next("[img]"), self.next("[img] ")]
-            .into_iter()
-            .flatten()
-            .min()?;
+        let index = (self.cursor..self.limit).find(|&i| {
+            matches!(self.spans[i].2, "[img]" | "[img] ")
+                && self.span(i).style.add_modifier.contains(IMAGE)
+        })?;
         let (row, byte, _) = self.take(index);
         Some((row, byte))
     }
@@ -363,6 +521,8 @@ impl<'a> Display<'a> {
         events: &mut impl Iterator<Item = (Event<'src>, Range<usize>)>,
         starts: &[usize],
         positions: &mut [Option<Position>],
+        source: &'src str,
+        map: &mut SourceMap,
     ) -> Option<DiagramSource> {
         let first = source_line(starts, range.start);
         let last = source_line(starts, range.end.saturating_sub(1));
@@ -373,11 +533,26 @@ impl<'a> Display<'a> {
             match event {
                 Event::Text(value) if !diagram => {
                     let start = source_line(starts, range.start);
+                    let raw = borrowed_range(source, &value)
+                        .filter(|raw| range.start <= raw.start && raw.end <= range.end)
+                        .unwrap_or(range);
+                    let literal = source[raw.clone()].lines().eq(value.lines());
+                    let mut raw_start = raw.start;
+                    let mut raw_parts = source[raw].split_inclusive('\n');
                     for (index, part) in value.split_inclusive('\n').enumerate() {
-                        if body.last().is_none_or(|&(line, _)| line != start + index) {
-                            body.push((start + index, String::new()));
+                        if body
+                            .last()
+                            .is_none_or(|(line, _, _)| *line != start + index)
+                        {
+                            body.push((start + index, String::new(), Vec::new()));
                         }
-                        body.last_mut().unwrap().1.push_str(part);
+                        let (_, text, pieces) = body.last_mut().unwrap();
+                        let payload = part.trim_end_matches(['\r', '\n']);
+                        if literal && !payload.is_empty() {
+                            pieces.push((text.len(), raw_start..raw_start + payload.len()));
+                        }
+                        text.push_str(part);
+                        raw_start += raw_parts.next().map_or(0, str::len);
                     }
                 }
                 Event::End(TagEnd::CodeBlock) => break,
@@ -401,42 +576,49 @@ impl<'a> Display<'a> {
             // Highlighting may omit a line on failure. Only advance on a
             // matching body row rather than shifting the remaining source lines.
             let mut row = open + 1;
-            for (line, value) in &body {
+            for (line, value, pieces) in &body {
                 let value = value.trim_end_matches(['\r', '\n']);
                 if row < close && self.ends_with(row, value) {
                     anchor(positions, *line, Some((row, 0)));
+                    // If highlighting dropped a row, equal text on a later row
+                    // is not evidence of correspondence. Skip character mapping.
+                    if close - open - 1 == body.len() {
+                        let rendered = self.text.lines[row].to_string();
+                        let prefix = normalized_len(&rendered[..rendered.len() - value.len()]);
+                        for (offset, raw) in pieces {
+                            if *offset <= value.len() {
+                                map.literal(
+                                    row,
+                                    prefix + normalized_len(&value[..*offset]),
+                                    &source[raw.clone()],
+                                    raw.start,
+                                );
+                            }
+                        }
+                    }
                     row += 1;
                 }
             }
-            if fenced && last > body.last().map_or(first, |&(line, _)| line) {
+            if fenced && last > body.last().map_or(first, |(line, _, _)| *line) {
                 anchor(positions, last, Some((close, 0)));
             }
         }
         None
     }
 
-    fn table<'src>(
-        &mut self,
-        events: &mut impl Iterator<Item = (Event<'src>, Range<usize>)>,
-        starts: &[usize],
-        positions: &mut [Option<Position>],
-    ) {
-        let rows = self.table_rows();
-        let mut source_rows = Vec::new();
-        for (event, range) in events.by_ref() {
-            match event {
-                Event::Start(Tag::TableHead | Tag::TableRow) => {
-                    source_rows.push(source_line(starts, range.start));
-                }
-                Event::End(TagEnd::Table) => break,
-                _ => {}
-            }
-        }
-        if rows.len() == source_rows.len() {
-            for (line, row) in source_rows.into_iter().zip(rows) {
-                anchor(positions, line, Some((row, 0)));
-            }
-        }
+    fn next_table_cell(&self, cells: &mut Range<usize>) -> Option<Position> {
+        let border = |i: usize| {
+            let row = self.spans[i].0;
+            self.text.lines[row].spans[i - self.line_starts[row]]
+                .style
+                .add_modifier
+                .contains(BORDER_MARKER)
+        };
+        let left = cells.clone().find(|&i| border(i))?;
+        let right = (left + 1..cells.end).find(|&i| border(i))?;
+        cells.start = right;
+        // Each cell's content is enclosed by separate padding spans.
+        (left + 2 < right).then_some((left + 2, right - 1))
     }
 
     fn code_fence(&mut self) -> Option<(usize, usize, &'a str)> {

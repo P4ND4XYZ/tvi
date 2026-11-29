@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::markdown::MarkdownResources;
+use crate::markdown::{MarkdownResources, SourceSpan};
 
 use super::super::{Direction, ViewRows, Viewport, search::Search};
 use super::DocumentLink;
@@ -24,6 +24,22 @@ impl Markdown {
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(crate) fn source_coordinates(&self, span: SourceSpan) -> [(usize, usize); 2] {
+        [span.start, span.end].map(|byte| {
+            let prefix = &self.text.as_bytes()[..byte];
+            let start = prefix
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |i| i + 1);
+            let line = prefix[..start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            (line, byte - start + 1)
+        })
     }
 
     pub(super) fn links(&self) -> &[DocumentLink] {

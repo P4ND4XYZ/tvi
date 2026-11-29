@@ -25,6 +25,7 @@ Luaでtviを設定し、キーの割り当てや本文ビューの操作を追�
 | `tvi.ui.supports_pdf()` | このセッションで[PDF表示](pdf.md)に対応していれば `true` |
 | `tvi.ui.notify(message)` | 状態欄の通知だけを更新する |
 | `view:document()` | 表示中の[文書ハンドル](#文書ハンドル)を返す。文書がないときだけ `nil`、ビューが閉じているときはLuaエラー |
+| `view:cursor_position()` | 表示中の本文カーソルの端末セル座標 `{row, col}`。本文カーソルが表示されないときは `nil` |
 | `tvi.process.run(program, opts)` | 指定のプログラムをシェルを介さず同期実行する。`opts.args` は文字列の配列、`opts.cwd` は作業ディレクトリ（いずれも省略可） |
 | `view:open_file(path)` | 絶対パスを指定してそのビューで開く。Markdownは成功時に `true, nil`、その場での失敗時は `false, err`、PDFの読み込み開始時は `true, nil, true` を返す |
 | `view:open_float(opts)` | ビューに紐づくフロートを開き、ハンドルを返す |
@@ -32,13 +33,22 @@ Luaでtviを設定し、キーの割り当てや本文ビューの操作を追�
 | `listener:close()` | 受信を終了してポートを解放する。閉じたハンドルで何度呼んでもよい |
 | `float:update(opts)` / `float:close()` | そのフロートの表示を更新・終了する |
 
-キーマップの `mode` は `normal`・`command`・`search` です。
+キーマップの `mode` は `normal`・`visual`・`command`・`search` です。
 同じモードでは、本体の既定操作や利用者が登録済みの操作と同じキー列は登録できません。
+ただし、MarkdownのNORMALに追加された `h`・`l`・`←`・`→`・`v` は、設定済みのNORMALキーマップを優先します。
 キー列が操作に一致しても、より長いキー列の先頭なら、次のキーを最大300ミリ秒待ちます。
 COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキーを変更せず、未使用のショートカットを登録できます。
 修飾キーや特殊キーは `<C-x>`（Ctrl-x）、`<F2>` のように書きます。`<` 自体を割り当てる場合は `<lt>` と書きます。
 
 取得したビューハンドルはフォーカスが移っても対象が変わりません。`open_file` は失敗しても文書や閲覧履歴を変更しません。
+
+### 文字選択のキーマップと本文カーソル
+
+`tvi.keymap.set("visual", keys, callback, opts)` はMarkdownのVISUALでのみ有効です。通常文字からなるキー列も登録でき、選択中にそのキー列を入力すると `callback(path, range)` が呼ばれます。ほかのモードのコールバックは引数を取りません。
+
+- `path` は `doc:path()` と同じUTF-8絶対パスです。
+- `range` は読み込み済みの元ファイル上の `{start_line, start_col, end_line, end_col}` です。行とUTF-8バイト列は1始まりで、元ファイル順に並び、終端は含みません。端点の間にあるMarkdown記号や改行は含みます。たとえば `**太字**x` の太字のみを選ぶと `(1,3)–(1,9)`、`x` まで選ぶと `(1,3)–(1,12)` です。
+- `view:cursor_position()` の座標はtvi表示領域左上を `(1,1)` とし、スクロールや折り返しを反映します。VISUALでは移動側の端点を指し、コールバック内から取得できます。PDF、入力欄、フロートやヘルプの表示中など、本文カーソルが見えないときは `nil` です。
 
 ### 文書ハンドル
 
@@ -51,7 +61,7 @@ COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキ�
 | `doc:project_root(opts?)` | 共通 | 文書のディレクトリから上へ、`opts.root_markers` のいずれかを含む最も近いディレクトリを探す。既定のマーカーは `{ ".git" }`。該当なしなら文書のディレクトリ。成功時は絶対パス、失敗時は `nil, err` |
 | `doc:links()` | Markdown | 対象リンクを出現順に返す。各候補は `id`、`label`、`target` を持つ |
 | `doc:resolve_link(id)` | Markdown | リンク先の絶対パスを `path, nil`、失敗時は `nil, err` として返す。リンク先の存在は確認しない |
-| `doc:scroll_to_line(line)` | Markdown | 元ファイルの1始まりの行へ本文をスクロールする。戻り値なし |
+| `doc:scroll_to_line(line)` | Markdown | 元ファイルの1始まりの行へ本文をスクロールする。指定行に選べる文字があればカーソルも移す。戻り値なし |
 | `doc:zoom()` | PDF | 現在表示している倍率を返す。`1.0` は本文幅に合わせた表示 |
 | `doc:set_zoom(scale)` | PDF | 倍率の変更を要求する。受付時は `true, nil`、即時拒否は `false, err`。変更が反映されるまで `zoom()` は以前の倍率を返す |
 | `doc:pan_x(columns)` | PDF | 本文を横に移動する。Luaの整数型だけを受け付け、正は右、負は左、端で止まる。戻り値なし |

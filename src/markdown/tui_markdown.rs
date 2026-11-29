@@ -64,7 +64,9 @@ impl TuiMarkdown {
             // ライブラリ側のフェンス位置を確認できなければ、元のコードを描画する。
             return self.render_document(markdown, width, resources);
         };
-        let (source_positions, diagram_sources) = super::source_lines::collect(&source, &text);
+        let (source_positions, diagram_sources, mut source_map) =
+            super::source_lines::collect(&source, &text);
+        source_map.set_source(markdown, is_unsafe_control);
         for diagram in &diagram_lines {
             text.lines[diagram.line] = Line::default();
         }
@@ -110,11 +112,13 @@ impl TuiMarkdown {
         });
         let lines = text.lines.into_iter().map(|line| {
             let spans = line.spans.into_iter().map(|span| {
+                let mut style = span.style;
+                style.add_modifier.remove(GENERATED);
                 Span::styled(
                     span.content
                         .replace('\t', "    ")
                         .replace(char::is_control, "�"),
-                    span.style,
+                    style,
                 )
             });
             let mut owned = spans.collect::<Line<'static>>().style(line.style);
@@ -126,6 +130,7 @@ impl TuiMarkdown {
         let mut document = RenderedMarkdown::new(owned, width);
         document.tables = tables;
         document.diagram_sources = diagram_sources;
+        document.source_map = source_map;
         let mut seen = vec![false; document.line_ranges().len()];
         document.source_positions = source_positions
             .into_iter()
@@ -228,10 +233,11 @@ const IMAGE_POSITION: Modifier = Modifier::HIDDEN;
 const HEADING_SHIFT: u32 = 9;
 const HEADING: Modifier = Modifier::from_bits_retain(7 << HEADING_SHIFT);
 pub(super) const QUOTE: Modifier = Modifier::from_bits_retain(1 << 12);
-const LINK: Modifier = Modifier::from_bits_retain(1 << 13);
+pub(super) const LINK: Modifier = Modifier::from_bits_retain(1 << 13);
 // CODE tags inline spans or an entire fenced/indented block line.
 const CODE: Modifier = Modifier::from_bits_retain(1 << 14);
-const IMAGE: Modifier = Modifier::from_bits_retain(1 << 15);
+pub(super) const IMAGE: Modifier = Modifier::from_bits_retain(1 << 15);
+pub(super) const GENERATED: Modifier = Modifier::RAPID_BLINK;
 
 // Markdown input cannot emit NUL: raw controls are sanitized before parsing.
 pub(super) const CODE_OPEN: &str = "\0tvi-code-open:";
@@ -332,6 +338,12 @@ impl ::tui_markdown::StyleSheet for PositionMarkers {
 
     fn link(&self) -> Style {
         ::tui_markdown::DefaultStyleSheet.link().add_modifier(LINK)
+    }
+
+    fn heading_meta(&self) -> Style {
+        ::tui_markdown::DefaultStyleSheet
+            .heading_meta()
+            .add_modifier(GENERATED)
     }
 
     fn code(&self) -> Style {

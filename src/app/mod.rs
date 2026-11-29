@@ -1,4 +1,5 @@
 mod command;
+mod cursor;
 mod document;
 mod search;
 #[cfg(test)]
@@ -10,6 +11,8 @@ use std::{
 };
 
 use command::Command;
+pub(crate) use cursor::CursorCell;
+pub use cursor::CursorGrid;
 pub(crate) use document::PdfDocument;
 pub use document::{Document, DocumentLink};
 pub use search::Direction;
@@ -18,12 +21,15 @@ pub(crate) use search::PdfSearch;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Normal,
+    Visual,
     Command,
     Search(Direction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
+    CharacterLeft,
+    CharacterRight,
     LineDown,
     LineUp,
     HalfDown,
@@ -43,6 +49,7 @@ pub(crate) enum ScrollEdge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Move(Motion),
+    StartVisual,
     StartCommand,
     StartSearch(Direction),
     Insert(char),
@@ -63,6 +70,7 @@ pub struct App {
     prompt: String,
     notice: Option<String>,
     viewport: Viewport,
+    cursor: cursor::Cursor,
     help: bool,
     quit: bool,
 }
@@ -94,6 +102,10 @@ pub trait ViewRows {
     fn anchor_at(&self, row: usize) -> Option<ViewAnchor>;
 
     fn row_at(&self, position: ViewAnchor) -> usize;
+
+    fn cursor_grid(&self) -> Option<&CursorGrid> {
+        None
+    }
 
     fn row_at_ordered(&self, position: ViewAnchor) -> usize {
         let (mut start, mut end) = (0, self.len());
@@ -166,6 +178,7 @@ impl Viewport {
         }
         let half = (self.height / 2).max(1);
         let next = match motion {
+            Motion::CharacterLeft | Motion::CharacterRight => return,
             Motion::LineDown => self.top.saturating_add(1),
             Motion::LineUp => self.top.saturating_sub(1),
             Motion::HalfDown => self.top.saturating_add(half),
@@ -195,6 +208,7 @@ impl App {
             prompt: String::new(),
             notice: None,
             viewport: Viewport::default(),
+            cursor: cursor::Cursor::default(),
             help: false,
             quit: false,
         }
@@ -256,6 +270,7 @@ impl App {
     pub(crate) fn replace_document(&mut self, mut document: Document) {
         document.inherit_search(&mut self.document);
         self.document = document;
+        self.cursor = cursor::Cursor::default();
     }
 
     pub fn open_document(&mut self, document: Document) {
@@ -266,6 +281,7 @@ impl App {
             anchor: self.viewport.anchor,
         });
         self.viewport = Viewport::default();
+        self.cursor = cursor::Cursor::default();
         self.mode = Mode::Normal;
         self.prompt.clear();
         self.notice = None;
@@ -295,6 +311,7 @@ impl App {
                 anchor: entry.anchor,
                 ..Viewport::default()
             };
+            self.cursor = cursor::Cursor::default();
             self.notice = None;
         }
     }
@@ -357,6 +374,7 @@ impl App {
 
     pub fn reflow(&mut self, rows: &impl ViewRows, height: usize) {
         self.viewport.reflow(rows, height);
+        self.sync_cursor(rows);
     }
 
     pub(crate) fn reflow_current_height(&mut self, rows: &impl ViewRows) {
@@ -384,8 +402,28 @@ impl App {
             return;
         }
         match (self.mode, action) {
+            (Mode::Normal, Action::StartVisual) if self.document.markdown().is_some() => {
+                self.begin_visual(rows);
+            }
+            (Mode::Visual, Action::Cancel) => self.end_visual(),
+            (
+                Mode::Normal | Mode::Visual,
+                Action::Move(
+                    motion @ (Motion::CharacterLeft
+                    | Motion::CharacterRight
+                    | Motion::LineDown
+                    | Motion::LineUp),
+                ),
+            ) if self.document.markdown().is_some() && self.move_cursor(motion, rows) => {}
             (Mode::Normal, Action::Move(motion)) => {
+                let old_top = self.viewport.top;
                 self.document.navigate(&mut self.viewport, motion, rows);
+                if let Some(grid) = rows.cursor_grid()
+                    && (self.viewport.top != old_top
+                        || matches!(motion, Motion::Start | Motion::End))
+                {
+                    self.place_visible_cursor(grid, motion == Motion::End);
+                }
             }
             (Mode::Normal, Action::StartCommand) => self.start_input(Mode::Command),
             (Mode::Normal, Action::StartSearch(direction)) => {
@@ -395,6 +433,11 @@ impl App {
                 self.notice = self
                     .document
                     .repeat_search(&mut self.viewport, rows, reverse);
+                if self.notice.is_none()
+                    && let Some(grid) = rows.cursor_grid()
+                {
+                    self.place_search_cursor(grid);
+                }
             }
             (Mode::Normal, Action::JumpBack) => self.jump_back(),
             (Mode::Normal, Action::Help) => self.help = true,
@@ -416,6 +459,11 @@ impl App {
                 self.notice =
                     self.document
                         .submit_search(&mut self.viewport, rows, text, query, direction);
+                if self.notice.is_none()
+                    && let Some(grid) = rows.cursor_grid()
+                {
+                    self.place_search_cursor(grid);
+                }
             }
             _ => {}
         }

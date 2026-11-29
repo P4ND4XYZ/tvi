@@ -23,6 +23,10 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    fn cursor_position(&self, _view: u64) -> Result<Option<Position>, String> {
+        Ok(None)
+    }
+
     fn current_view(&self) -> Result<u64, String> {
         Ok(self.view.get())
     }

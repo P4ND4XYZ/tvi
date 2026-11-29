@@ -4,9 +4,11 @@ use ratatui::text::Text;
 
 pub(crate) mod mermaid;
 mod source_lines;
+mod source_map;
 mod table;
 pub mod tui_markdown;
 
+pub(crate) use source_map::{SourceMap, SourceSpan};
 pub(crate) use table::{Table, TableLine};
 
 pub trait MarkdownRenderer {
@@ -68,6 +70,7 @@ pub struct RenderedMarkdown {
     pub(crate) tables: Vec<Table>,
     pub(crate) expanded_diagrams: Vec<Range<usize>>,
     pub(crate) source_positions: Vec<Option<SourcePosition>>,
+    pub(crate) source_map: SourceMap,
     // In source order, one entry per diagram image marker.
     pub(crate) diagram_sources: Vec<DiagramSource>,
     #[cfg(test)]
@@ -109,6 +112,7 @@ impl RenderedMarkdown {
             tables: Vec::new(),
             expanded_diagrams: Vec::new(),
             source_positions: Vec::new(),
+            source_map: SourceMap::default(),
             diagram_sources: Vec::new(),
             #[cfg(test)]
             width: _width,

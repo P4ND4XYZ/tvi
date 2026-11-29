@@ -1,3 +1,4 @@
+mod cursor;
 pub(crate) mod pdf_marks;
 mod pdf_zoom;
 mod table;
@@ -15,8 +16,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::images::PlacedImage;
 use crate::{
-    app::{ViewAnchor, ViewRows},
-    markdown::{DiagramSource, RenderedMarkdown, SourcePosition},
+    app::{CursorCell, CursorGrid, ViewAnchor, ViewRows},
+    markdown::{DiagramSource, RenderedMarkdown, SourceMap, SourcePosition},
     terminal::ImageMode,
 };
 
@@ -54,6 +55,8 @@ pub struct Layout<'a> {
     search_len: usize,
     reflowed: Vec<(Range<usize>, Range<usize>)>,
     source_positions: &'a [Option<SourcePosition>],
+    source_map: Option<&'a SourceMap>,
+    cursor: Option<CursorGrid>,
     diagram_sources: &'a [DiagramSource],
     logical_rows: Vec<usize>,
     images: Vec<PlacedImage>,
@@ -81,6 +84,8 @@ impl Layout<'static> {
             search_len: 0,
             reflowed: Vec::new(),
             source_positions: &[],
+            source_map: None,
+            cursor: None,
             diagram_sources: &[],
             logical_rows: Vec::new(),
             images: Vec::new(),
@@ -177,6 +182,8 @@ impl<'a> Layout<'a> {
             search_len: document.search_text().len(),
             reflowed: Vec::new(),
             source_positions: &document.source_positions,
+            source_map: Some(&document.source_map),
+            cursor: None,
             diagram_sources: &document.diagram_sources,
             logical_rows: Vec::with_capacity(original.lines.len() + 1),
             images: Vec::new(),
@@ -250,7 +257,13 @@ impl<'a> Layout<'a> {
             }
         }
         layout.logical_rows.push(layout.rows.len());
+        layout.cursor = Some(cursor::build(&layout, document));
         layout
+    }
+
+    pub(crate) fn cursor_for_source_line(&self, line: usize) -> Option<CursorCell> {
+        let bytes = self.source_map?.line(line)?;
+        self.cursor.as_ref()?.on_source_line(bytes.start, bytes.end)
     }
 
     pub(crate) fn row_for_source_line(&self, line: usize) -> Option<usize> {
@@ -500,6 +513,10 @@ impl<'a> Layout<'a> {
 }
 
 impl ViewRows for Layout<'_> {
+    fn cursor_grid(&self) -> Option<&CursorGrid> {
+        self.cursor.as_ref()
+    }
+
     fn len(&self) -> usize {
         self.rows.len()
     }
@@ -704,6 +721,54 @@ mod tests {
     }
 
     #[test]
+    fn cursor_mapping_excludes_synthetic_table_cells_even_when_wrapped() {
+        let source = "| **太字太** | xy |\r\n| --- | --- |\r\n| z│ | e\u{301} |";
+        let document = TuiMarkdown.render(source, 12);
+        for width in [12, 30] {
+            let layout = Layout::at_width(&document, width);
+            let grid = layout.cursor_grid().unwrap();
+            let mut cells = grid.in_rows(0, layout.rows().len()).to_vec();
+            cells.sort_unstable_by_key(|cell| cell.source);
+            let mapped = cells
+                .iter()
+                .map(|cell| &source[cell.source.start..cell.source.end])
+                .collect::<Vec<_>>();
+            assert_eq!(mapped, ["太", "字", "太", "x", "y", "z", "│", "e\u{301}"]);
+            assert!(grid.in_rows(0, 1).is_empty()); // top border
+            let first = cells[0];
+            assert_eq!((first.row, first.left, first.right), (1, 2, 4));
+            assert_eq!(cells[1].row, if width == 12 { 2 } else { 1 });
+            assert_eq!(
+                layout.cursor_for_source_line(2).unwrap().source,
+                cells[5].source
+            );
+            assert!(layout.cursor_for_source_line(1).is_none());
+        }
+    }
+
+    #[test]
+    fn cursor_mapping_uses_original_bytes_for_entities_controls_and_code() {
+        let source = "> &gt; **e**\u{301} \\*\u{1b} `aa\r\naa`\r\n\r\n```rust\r\nlet x = 1;\r\n```";
+        let document = TuiMarkdown.render(source, 36);
+        let layout = Layout::new(&document);
+        let grid = layout.cursor_grid().unwrap();
+        let cells = grid.in_rows(0, layout.len());
+        let slices = cells
+            .iter()
+            .map(|cell| &source[cell.source.start..cell.source.end])
+            .collect::<Vec<_>>();
+        assert_eq!((cells[0].left, slices[0]), (2, "&gt;"));
+        assert!(slices.contains(&"e**\u{301}"), "{slices:?}");
+        assert!(slices.contains(&"*"), "{slices:?}");
+        assert!(slices.contains(&"\u{1b}"), "{slices:?}");
+        assert_eq!(slices.iter().filter(|&&ch| ch == "a").count(), 4);
+        assert!(
+            slices.ends_with(&["l", "e", "t", " ", "x", " ", "=", " ", "1", ";"]),
+            "{slices:?}"
+        );
+    }
+
+    #[test]
     fn source_lines_follow_content_through_wraps_and_hidden_lines() {
         let source = "abcdefgh ijkl\nTARGET overlong\n\n[hidden]: /x\n\n# End\n\n[tail]: /y\n";
         let document = TuiMarkdown.render(source, 8);
@@ -719,6 +784,64 @@ mod tests {
     }
 
     #[test]
+    fn cursor_mapping_for_multiline_list_code_uses_both_physical_lines() {
+        let source = "- `first\n  second`";
+        let document = TuiMarkdown.render(source, 8);
+        let layout = Layout::new(&document);
+        assert_eq!(layout.text().lines[0].to_string(), "- first ");
+        assert_eq!(layout.text().lines[1].to_string(), "second");
+        let grid = layout.cursor_grid().unwrap();
+        let starts: Vec<_> = grid
+            .in_rows(0, layout.len())
+            .iter()
+            .map(|cell| {
+                assert_eq!(cell.source.end, cell.source.start + 1);
+                cell.source.start
+            })
+            .collect();
+        assert_eq!(starts, (3..8).chain(11..17).collect::<Vec<_>>());
+        let continued = layout.cursor_for_source_line(1).unwrap();
+        assert_eq!(
+            (continued.row, continued.left, continued.source.start),
+            (1, 0, 11)
+        );
+        assert_eq!(layout.row_for_source_line(1), Some(1));
+    }
+
+    #[test]
+    fn cursor_mapping_for_list_code_distinguishes_prefix_from_literal_indent() {
+        for (source, first, continued) in [
+            ("- `first\n    second`", 3..8, 11..19),
+            ("- `first\n second`", 3..8, 9..16),
+            ("- `first\n\tsecond`", 3..8, 10..16),
+            ("- > `first\r\n  > second`", 5..10, 16..22),
+            ("> 12. `first\n>     second`", 7..12, 19..25),
+            ("`first\n  second`", 1..6, 7..15),
+        ] {
+            let document = TuiMarkdown.render(source, 40);
+            let layout = Layout::new(&document);
+            let grid = layout.cursor_grid().unwrap();
+            let starts: Vec<_> = grid
+                .in_rows(0, layout.len())
+                .iter()
+                .map(|cell| {
+                    assert_eq!(cell.source.end, cell.source.start + 1, "{source:?}");
+                    cell.source.start
+                })
+                .collect();
+            assert_eq!(
+                starts,
+                first.chain(continued.clone()).collect::<Vec<_>>(),
+                "{source:?}"
+            );
+            assert_eq!(
+                layout.cursor_for_source_line(1).unwrap().source.start,
+                continued.start
+            );
+        }
+    }
+
+    #[test]
     fn repeating_inline_code_is_located_on_its_own_physical_line() {
         let document = TuiMarkdown.render("`again again\r\nagain`\n", 6);
         let layout = Layout::new(&document);
@@ -728,10 +851,16 @@ mod tests {
 
     #[test]
     fn source_line_can_target_a_decoded_multiline_link_destination() {
-        let document = TuiMarkdown.render("0123456789 [label](\nfoo&amp;bar\n)\n", 6);
+        let source = "0123456789 [label](\nfoo&amp;bar\n)\n";
+        let document = TuiMarkdown.render(source, 6);
         let layout = Layout::new(&document);
         assert_eq!(layout.text().lines[3].to_string(), "foo&ba");
         assert_eq!(layout.row_for_source_line(1), Some(3));
+        let target = layout.cursor_for_source_line(1).unwrap();
+        assert_eq!((target.row, target.left), (3, 0));
+        assert_eq!(&source[target.source.start..target.source.end], "f");
+        let entity = &layout.cursor_grid().unwrap().in_rows(3, 4)[3].source;
+        assert_eq!(&source[entity.start..entity.end], "&amp;");
     }
 
     #[test]

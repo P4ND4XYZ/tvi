@@ -14,7 +14,9 @@ Luaの組み込みには `mlua` の `lua54` と `vendored` を使います。
 | Rustの受信基盤 | ループバック限定のソケットと、上限付きの非ブロッキング受信 |
 | Rustのプロセス基盤 | 汎用の同期実行、起動エラーと終了結果の区別 |
 
-`main` がLua連携層と閲覧・UI基盤を組み合わせます。`mlua` の型は連携層に閉じ込め、`app` やMarkdown adapterはLuaに依存しません。リンク抽出はMarkdown adapter側に置き、LuaでMarkdownを再解釈しません。
+`session` がLua連携層と閲覧・UI基盤を組み合わせます。Luaからの閲覧操作は `session` が実装する `lua::Host` を介して呼び出すため、`lua` は `session` に依存しません。フロート設定とキーマップには `ui` の型を使います。
+
+`mlua` の型は連携層に閉じ込め、`app` やMarkdown adapterはLuaに依存しません。リンク抽出はMarkdown adapter側に置き、LuaでMarkdownを再解釈しません。
 
 ## ローカル受信
 

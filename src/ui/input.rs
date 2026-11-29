@@ -11,6 +11,7 @@ use crate::app::{Action, Direction, Mode, Motion};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeymapMode {
     Normal,
+    Visual,
     Command,
     Search,
 }
@@ -19,6 +20,7 @@ impl From<Mode> for KeymapMode {
     fn from(mode: Mode) -> Self {
         match mode {
             Mode::Normal => Self::Normal,
+            Mode::Visual => Self::Visual,
             Mode::Command => Self::Command,
             Mode::Search(_) => Self::Search,
         }
@@ -29,6 +31,7 @@ impl From<Mode> for KeymapMode {
 pub enum InputAction {
     Builtin(Action),
     Lua(u64),
+    VisualLua(u64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,7 +96,38 @@ impl From<KeyEvent> for Chord {
     }
 }
 
-use KeyCode::{Char, Down, F, PageDown, PageUp, Up};
+use KeyCode::{Char, Down, Esc, F, Left, PageDown, PageUp, Right, Up};
+
+const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
+    (
+        &[Chord::plain(Char('h'))],
+        Action::Move(Motion::CharacterLeft),
+    ),
+    (&[Chord::plain(Left)], Action::Move(Motion::CharacterLeft)),
+    (
+        &[Chord::plain(Char('l'))],
+        Action::Move(Motion::CharacterRight),
+    ),
+    (&[Chord::plain(Right)], Action::Move(Motion::CharacterRight)),
+    (&[Chord::plain(Char('v'))], Action::StartVisual),
+];
+
+const VISUAL_BINDINGS: &[(&[Chord], Action)] = &[
+    (
+        &[Chord::plain(Char('h'))],
+        Action::Move(Motion::CharacterLeft),
+    ),
+    (&[Chord::plain(Left)], Action::Move(Motion::CharacterLeft)),
+    (
+        &[Chord::plain(Char('l'))],
+        Action::Move(Motion::CharacterRight),
+    ),
+    (&[Chord::plain(Right)], Action::Move(Motion::CharacterRight)),
+    (&[Chord::plain(Char('j'))], Action::Move(Motion::LineDown)),
+    (&[Chord::plain(Down)], Action::Move(Motion::LineDown)),
+    (&[Chord::plain(Char('k'))], Action::Move(Motion::LineUp)),
+    (&[Chord::plain(Up)], Action::Move(Motion::LineUp)),
+];
 
 const NORMAL_BINDINGS: &[(&[Chord], Action)] = &[
     (&[Chord::plain(Char('j'))], Action::Move(Motion::LineDown)),
@@ -196,13 +230,23 @@ impl Keymap {
         is_default: bool,
     ) -> Result<(), String> {
         let sequence = parse_sequence(keys)?;
-        if mode != KeymapMode::Normal && sequence.iter().any(|&key| prompt_key(key).is_some()) {
+        if matches!(mode, KeymapMode::Command | KeymapMode::Search)
+            && sequence.iter().any(|&key| prompt_key(key).is_some())
+        {
             return Err(format!(
                 "key sequence {keys:?} is reserved for prompt input"
             ));
         }
-        if mode == KeymapMode::Normal
-            && NORMAL_BINDINGS.iter().any(|(builtin, _)| {
+        let builtins = match mode {
+            KeymapMode::Normal => NORMAL_BINDINGS,
+            KeymapMode::Visual => VISUAL_BINDINGS,
+            _ => &[],
+        };
+        if (mode == KeymapMode::Visual
+            && sequence
+                .iter()
+                .any(|key| key.matches_builtin(Chord::plain(Esc))))
+            || builtins.iter().any(|(builtin, _)| {
                 sequence.len() == builtin.len()
                     && sequence
                         .iter()
@@ -231,10 +275,15 @@ impl Keymap {
         Ok(())
     }
 
-    fn find(&self, mode: KeymapMode, keys: &[KeyEvent]) -> KeyMatch {
+    fn find(&self, mode: KeymapMode, keys: &[KeyEvent], markdown: bool) -> KeyMatch {
         let mut matched = KeyMatch::default();
-        if mode == KeymapMode::Normal {
-            for &(sequence, action) in NORMAL_BINDINGS {
+        if matches!(mode, KeymapMode::Normal | KeymapMode::Visual) {
+            let (builtins, additions) = match mode {
+                KeymapMode::Visual => (VISUAL_BINDINGS, &[][..]),
+                _ if markdown => (NORMAL_BINDINGS, MARKDOWN_BINDINGS),
+                _ => (NORMAL_BINDINGS, &[][..]),
+            };
+            for &(sequence, action) in builtins.iter().chain(additions) {
                 if keys.len() <= sequence.len()
                     && keys
                         .iter()
@@ -255,7 +304,12 @@ impl Keymap {
                     .zip(&binding.keys)
                     .all(|(&key, &chord)| Chord::from(key) == chord)
             {
-                matched.include(binding.keys.len(), keys.len(), InputAction::Lua(binding.id));
+                let action = if mode == KeymapMode::Visual {
+                    InputAction::VisualLua(binding.id)
+                } else {
+                    InputAction::Lua(binding.id)
+                };
+                matched.include(binding.keys.len(), keys.len(), action);
             }
         }
         matched
@@ -285,7 +339,7 @@ impl Input {
             .action
         {
             InputAction::Builtin(action) => Some(action),
-            InputAction::Lua(_) => None,
+            InputAction::Lua(_) | InputAction::VisualLua(_) => None,
         }
     }
 
@@ -320,6 +374,7 @@ impl Input {
         })
     }
 
+    #[cfg(test)]
     pub fn dispatch(
         &mut self,
         key: KeyEvent,
@@ -330,11 +385,35 @@ impl Input {
         self.dispatch_at(key, mode, help_open, keymap, Instant::now())
     }
 
+    #[cfg(test)]
     fn dispatch_at(
         &mut self,
         key: KeyEvent,
         mode: Mode,
         help_open: bool,
+        keymap: &Keymap,
+        now: Instant,
+    ) -> Option<Dispatch> {
+        self.dispatch_body_at(key, mode, help_open, true, keymap, now)
+    }
+
+    pub(crate) fn dispatch_body(
+        &mut self,
+        key: KeyEvent,
+        mode: Mode,
+        help_open: bool,
+        markdown: bool,
+        keymap: &Keymap,
+    ) -> Option<Dispatch> {
+        self.dispatch_body_at(key, mode, help_open, markdown, keymap, Instant::now())
+    }
+
+    fn dispatch_body_at(
+        &mut self,
+        key: KeyEvent,
+        mode: Mode,
+        help_open: bool,
+        markdown: bool,
         keymap: &Keymap,
         now: Instant,
     ) -> Option<Dispatch> {
@@ -349,6 +428,13 @@ impl Input {
                     replay: Vec::new(),
                 },
             );
+        }
+        if mode == Mode::Visual && Chord::from(key).matches_builtin(Chord::plain(Esc)) {
+            self.reset();
+            return Some(Dispatch {
+                action: InputAction::Builtin(Action::Cancel),
+                replay: Vec::new(),
+            });
         }
         if self.mode != Some(mode) {
             self.reset();
@@ -371,7 +457,7 @@ impl Input {
             let matched = if repeat && self.pending.len() > 1 {
                 KeyMatch::default()
             } else {
-                keymap.find(mode, &self.pending)
+                keymap.find(mode, &self.pending, markdown)
             };
             if matched.prefix && !repeat {
                 if let Some(dispatch) = matched.action {
@@ -604,6 +690,34 @@ mod tests {
                 Some(Action::Move(motion)),
             );
         }
+    }
+
+    #[test]
+    fn markdown_only_bindings_do_not_claim_pdf_keys() -> Result<(), String> {
+        let mut input = Input::default();
+        let mut map = Keymap::default();
+        for code in [Char('v'), Char('h'), Char('l'), Left, Right] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(
+                input
+                    .dispatch_body(key, Mode::Normal, false, false, &map)
+                    .is_none()
+            );
+            assert!(
+                input
+                    .dispatch_body(key, Mode::Normal, false, true, &map)
+                    .is_some()
+            );
+        }
+        map.register(KeymapMode::Normal, "v", 3, None)?;
+        let key = KeyEvent::new(Char('v'), KeyModifiers::NONE);
+        assert_eq!(
+            input
+                .dispatch_body(key, Mode::Normal, false, false, &map)
+                .map(|d| d.action),
+            Some(InputAction::Lua(3)),
+        );
+        Ok(())
     }
 
     #[test]
