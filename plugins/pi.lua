@@ -19,10 +19,46 @@ local function has_description(text)
   return false
 end
 
+local function readable(path)
+  local file = io.open(path, "rb")
+  if file then file:close() end
+  return file ~= nil
+end
+
+local function spawn_pi(program, opts)
+  local child, err = tvi.process.spawn(program or "pi", opts)
+  if child or program ~= nil or package.config:sub(1, 1) ~= "\\" or err.kind ~= "not_found" then
+    return child, err
+  end
+
+  -- シェルやカレントディレクトリを経由せず、PATH上の最初のpi.cmdと同じ場所だけを使う。
+  local path = (os.getenv("PATH") or "") .. ";"
+  local pos = 1
+  while pos <= #path do
+    local dir, next_pos = path:match('^"([^"]*)";()', pos)
+    if not dir then dir, next_pos = path:match("^([^;]*);()", pos) end
+    pos = next_pos
+    if dir:match("^%a:[/\\]") or dir:match("^[/\\][/\\]") then
+      local prefix = dir:gsub("[/\\]+$", "") .. "\\"
+      if readable(prefix .. "pi.cmd") then
+        local launcher = prefix .. "pi-launcher.js"
+        if not readable(launcher) then
+          return nil, { message = "この形式のpi.cmdは自動起動できません（同じ場所にpi-launcher.jsがありません）。programを指定してください" }
+        end
+        opts.args = { launcher, table.unpack(opts.args) }
+        child, err = tvi.process.spawn("node.exe", opts)
+        if not child then return nil, { message = "node.exe: " .. err.message } end
+        return child
+      end
+    end
+  end
+  return nil, err
+end
+
 function M.setup(opts)
   assert(not setup_done, "Pi is already configured")
   opts = opts or {}
-  local program = opts.program or "pi"
+  local program = opts.program
   local cwd = opts.cwd
   local max_waiting = opts.max_waiting or 20
   assert(math.type(max_waiting) == "integer" and max_waiting >= 0, "max_waiting must be a nonnegative integer")
@@ -300,7 +336,7 @@ function M.setup(opts)
 
   local function start()
     local link = { fragments = {}, framed_len = 0, ready = true }
-    local child, err = tvi.process.spawn(program, {
+    local child, err = spawn_pi(program, {
       args = args,
       cwd = cwd,
       on_stdout = function(bytes) receive(link, bytes) end,

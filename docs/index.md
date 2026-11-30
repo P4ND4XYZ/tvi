@@ -21,5 +21,5 @@
 ### 設計方針
 
 - [モジュール構成と依存関係](design/architecture.md): `session`を中心としたモジュール間の依存と責務、Markdown adapterの境界、[PDFワーカーの処理の流れ](design/architecture.md#pdfワーカーの処理の流れ)と文書の保持期間
-- [Lua連携の設計](design/lua-integration.md): RustとLuaの責務、入力と状態の管理
+- [Lua連携の設計](design/lua-integration.md): Rust・Lua・`session` の役割、ハンドルの有効範囲、非同期通知とコールバック
 - [Mermaid表示の設計](design/mermaid.md): 非同期変換と既存の画像表示の境界、PNGキャッシュ

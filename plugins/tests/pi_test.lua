@@ -365,5 +365,51 @@ return function()
   resumed:state(false)
   assert(#resumed.sent == 4 and resumed.sent[4].message:find("after-early-settlement", 1, true))
 
+  -- Exercise the default Windows launch via the visual mapping.
+  local config, getenv, io_open = package.config, os.getenv, io.open
+  local function launch_case(separator, program, first_error, cmd, launcher, expected, problem)
+    local dir = [[C:\Program Files\Pi;managed]]
+    package.config = separator .. "\n;\n?\n!\n-\n"
+    os.getenv = function(name)
+      assert(name == "PATH" and separator == "\\" and not program and first_error == "not_found")
+      return [[.;relative;"]] .. dir .. [[";D:\other]]
+    end
+    io.open = function(path)
+      assert(path:match("^%a:\\"), "relative PATH entry was searched")
+      if (cmd and path == dir .. "\\pi.cmd") or (launcher and path == dir .. "\\pi-launcher.js") then
+        return { close = function() end }
+      end
+    end
+    local calls = {}
+    tvi.process.spawn = function(name, opts)
+      calls[#calls + 1] = name
+      if #calls == 1 then
+        assert(table.concat(opts.args, "|") == "--extra|--mode|rpc|--no-session")
+        if first_error then return nil, { kind = first_error, message = "initial error" } end
+      else
+        assert(opts.cwd == "D:\\project")
+        assert(table.concat(opts.args, "|") == dir .. "\\pi-launcher.js|--extra|--mode|rpc|--no-session")
+      end
+      return { write = function() return true end }
+    end
+    package.loaded[module] = nil
+    require(module).setup { program = program, key = "<F5>", cwd = "D:\\project", args_prefix = { "--extra" } }
+    text("fixture")
+    assert(table.concat(calls, ",") == expected, table.concat(calls, ","))
+    if problem then
+      assert(floating and floating.header:find(problem, 1, true))
+      key("Esc")
+    else
+      assert(not floating)
+    end
+  end
+  launch_case("\\", nil, nil, true, true, "pi")
+  launch_case("\\", nil, "not_found", true, true, "pi,node.exe")
+  launch_case("\\", nil, "not_found", true, false, "pi", "pi-launcher.js")
+  launch_case("\\", nil, "not_found", false, true, "pi", "initial error")
+  launch_case("\\", nil, "spawn", true, true, "pi", "initial error")
+  launch_case("\\", "pi", "not_found", true, true, "pi", "initial error")
+  launch_case("/", nil, "not_found", true, true, "pi", "initial error")
+  package.config, os.getenv, io.open = config, getenv, io_open
   package.loaded[module] = nil
 end
