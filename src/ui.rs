@@ -122,7 +122,7 @@ pub(crate) fn body_cursor(
     {
         return None;
     }
-    let cell = layout.cursor_grid()?.at_source(app.cursor_source()?)?;
+    let cell = app.cursor_cell(layout.cursor_grid()?)?;
     let y = u16::try_from(cell.row.checked_sub(app.top_row())?).ok()?;
     let x = u16::try_from(cell.left).ok()?;
     (y < body.height && x < body.width).then(|| Position::new(body.x + x, body.y + y))
@@ -179,6 +179,7 @@ fn status_line(app: &App, len: usize) -> String {
 
     let mode = match app.mode() {
         Mode::Normal => "NORMAL",
+        Mode::Visual if app.visual_line() => "V-LINE",
         Mode::Visual => "VISUAL",
         Mode::Command => "COMMAND",
         Mode::Search(_) => "SEARCH",
@@ -264,7 +265,8 @@ fn highlight(
 
 const HELP: &str = "Help (Esc to close)\n\
     Markdown: h/j/k/l or arrows  Move cursor\n\
-    v  Select characters   Esc  Leave VISUAL\n\
+    ^/$  First nonblank/last character of the displayed row\n\
+    v/V  Select characters/source lines   Esc  Leave selection\n\
     PDF: j/↓ k/↑  Scroll line down/up\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\

@@ -22,6 +22,9 @@ pub(super) fn build(layout: &Layout<'_>, document: &RenderedMarkdown) -> CursorG
                         source,
                         search_start: cell.bytes.start,
                         search_end: cell.bytes.end,
+                        whitespace: document.search_text()[cell.bytes.clone()]
+                            .chars()
+                            .all(char::is_whitespace),
                     });
                 }
             }

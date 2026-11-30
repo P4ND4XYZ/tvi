@@ -30,6 +30,8 @@ pub enum Mode {
 pub enum Motion {
     CharacterLeft,
     CharacterRight,
+    RowStart,
+    RowEnd,
     LineDown,
     LineUp,
     HalfDown,
@@ -50,6 +52,7 @@ pub(crate) enum ScrollEdge {
 pub enum Action {
     Move(Motion),
     StartVisual,
+    StartVisualLine,
     StartCommand,
     StartSearch(Direction),
     Insert(char),
@@ -178,7 +181,9 @@ impl Viewport {
         }
         let half = (self.height / 2).max(1);
         let next = match motion {
-            Motion::CharacterLeft | Motion::CharacterRight => return,
+            Motion::CharacterLeft | Motion::CharacterRight | Motion::RowStart | Motion::RowEnd => {
+                return;
+            }
             Motion::LineDown => self.top.saturating_add(1),
             Motion::LineUp => self.top.saturating_sub(1),
             Motion::HalfDown => self.top.saturating_add(half),
@@ -402,8 +407,10 @@ impl App {
             return;
         }
         match (self.mode, action) {
-            (Mode::Normal, Action::StartVisual) if self.document.markdown().is_some() => {
-                self.begin_visual(rows);
+            (Mode::Normal, Action::StartVisual | Action::StartVisualLine)
+                if self.document.markdown().is_some() =>
+            {
+                self.begin_visual(rows, action == Action::StartVisualLine);
             }
             (Mode::Visual, Action::Cancel) => self.end_visual(),
             (
@@ -411,6 +418,8 @@ impl App {
                 Action::Move(
                     motion @ (Motion::CharacterLeft
                     | Motion::CharacterRight
+                    | Motion::RowStart
+                    | Motion::RowEnd
                     | Motion::LineDown
                     | Motion::LineUp),
                 ),

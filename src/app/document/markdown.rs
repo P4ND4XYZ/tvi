@@ -26,6 +26,19 @@ impl Markdown {
         &self.text
     }
 
+    pub(in crate::app) fn source_line(&self, byte: usize) -> SourceSpan {
+        let text = self.text.as_bytes();
+        let start = text[..byte]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let end = text[byte..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |i| byte + i + 1);
+        SourceSpan { start, end }
+    }
+
     pub(crate) fn source_coordinates(&self, span: SourceSpan) -> [(usize, usize); 2] {
         [span.start, span.end].map(|byte| {
             let prefix = &self.text.as_bytes()[..byte];

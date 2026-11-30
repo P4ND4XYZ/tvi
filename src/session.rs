@@ -1238,6 +1238,173 @@ mod tests {
     }
 
     #[test]
+    fn visual_line_keeps_source_range_across_resize_and_reports_exact_lua_endpoints()
+    -> Result<(), Box<dyn Error>> {
+        use KeyCode::{Char, Down, Esc, F, Up};
+        use ratatui::{
+            Terminal,
+            backend::{Backend, TestBackend},
+            style::Modifier,
+        };
+
+        let scratch = Scratch::new()?;
+        let init = scratch.init(
+            r#"
+            local view = tvi.ui.current_view()
+            tvi.keymap.set("visual", "<F2>", function(path, range)
+                assert(path == assert(view:document():path()))
+                tvi.ui.notify(string.format("%d:%d-%d:%d",
+                    range.start_line, range.start_col, range.end_line, range.end_col))
+            end)
+        "#,
+        )?;
+
+        for (i, (newline, eof, expected_last)) in [
+            ("\n", "\n", "1:1-4:1"),
+            ("\r\n", "\r\n", "1:1-4:1"),
+            ("\n", "", "1:1-3:5"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = scratch.0.join(format!("line-{i}.md"));
+            fs::write(&path, format!("**太字熟語**x{newline}{newline}last{eof}"))?;
+            let session = Rc::new(RefCell::new(Session::new(read_document(&path)?)));
+            let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init.clone()));
+            assert_eq!(diagnostic, None);
+            let mut terminal = Terminal::new(TestBackend::new(8, 6))?;
+            let mut keys = InputQueue::default();
+            let mut send = |width, code| {
+                let prepared = session.borrow_mut().display();
+                let layout = Layout::at_width(&prepared.document, width);
+                let modifiers = if code == Char('V') {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                };
+                assert!(keys.dispatch(
+                    Some(KeyEvent::new(code, modifiers)),
+                    &session,
+                    &runtime,
+                    &layout,
+                    prepared.document.search_text(),
+                ));
+            };
+            let draw = |terminal: &mut Terminal<TestBackend>, width| {
+                let prepared = session.borrow_mut().display();
+                let layout = Layout::at_width(&prepared.document, width);
+                terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
+                Ok::<_, std::convert::Infallible>(())
+            };
+            let expect_range = |expected| assert_eq!(session.borrow().app.notice(), Some(expected));
+
+            draw(&mut terminal, 8)?;
+            send(8, Char('V'));
+            send(8, Char('$'));
+            draw(&mut terminal, 8)?;
+            let status = (0..6)
+                .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
+                .collect::<String>();
+            assert_eq!(status, "V-LINE");
+            assert_eq!(
+                terminal.backend_mut().get_cursor_position()?,
+                Position::new(6, 0)
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(0, 1)].symbol(), "x");
+            assert!(buffer[(0, 1)].modifier.contains(Modifier::REVERSED));
+            assert!(!buffer[(1, 1)].modifier.contains(Modifier::REVERSED));
+            send(8, F(2));
+            expect_range("1:1-2:1");
+            send(8, Char('^'));
+            draw(&mut terminal, 8)?;
+            assert_eq!(
+                terminal.backend_mut().get_cursor_position()?,
+                Position::new(0, 0)
+            );
+
+            terminal.backend_mut().resize(20, 6);
+            draw(&mut terminal, 20)?;
+            send(20, F(2));
+            expect_range("1:1-2:1");
+
+            send(20, Down);
+            send(20, F(2));
+            expect_range(expected_last);
+            send(20, Up);
+            send(20, F(2));
+            expect_range("1:1-2:1");
+            send(20, Char('j'));
+            draw(&mut terminal, 20)?;
+            let moving_cursor = terminal.backend_mut().get_cursor_position()?;
+            send(20, Esc);
+            draw(&mut terminal, 20)?;
+            assert_eq!(terminal.backend_mut().get_cursor_position()?, moving_cursor);
+            assert_eq!(session.borrow().app.mode(), Mode::Normal);
+            assert!(session.borrow().app.visual_source().is_none());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_cursor_keys_keep_the_first_cell_of_an_expanded_tab() -> Result<(), Box<dyn Error>> {
+        use KeyCode::{Char, F};
+        use ratatui::{
+            Terminal,
+            backend::{Backend, TestBackend},
+        };
+
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("tabs.md");
+        fs::write(&path, "`a\tz`\n\n012345\n\n`a\t`")?;
+        let init = scratch.init(
+            r#"
+            local view = tvi.ui.current_view()
+            tvi.keymap.set("normal", "<F2>", function()
+                local p = assert(view:cursor_position())
+                tvi.ui.notify(string.format("%d,%d", p.row, p.col))
+            end)
+        "#,
+        )?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&path)?)));
+        let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
+        let prepared = session.borrow_mut().display();
+        let layout = Layout::at_width(&prepared.document, 20);
+        let mut terminal = Terminal::new(TestBackend::new(20, 7))?;
+        let mut keys = InputQueue::default();
+        let mut send = |code| {
+            assert!(keys.dispatch(
+                Some(KeyEvent::new(code, KeyModifiers::NONE)),
+                &session,
+                &runtime,
+                &layout,
+                prepared.document.search_text(),
+            ));
+        };
+        let draw = |terminal: &mut Terminal<TestBackend>| {
+            terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
+            Ok::<_, std::convert::Infallible>(())
+        };
+        draw(&mut terminal)?;
+        for (sequence, row, notice) in [("llh", 0, "1,2"), ("j", 2, "3,2"), ("G", 4, "5,2")] {
+            for ch in sequence.chars() {
+                send(Char(ch));
+            }
+            draw(&mut terminal)?;
+            assert_eq!(
+                terminal.backend_mut().get_cursor_position()?,
+                Position::new(1, row),
+                "{sequence}",
+            );
+            send(F(2));
+            assert_eq!(session.borrow().app.notice(), Some(notice), "{sequence}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lua_document_path_preserves_relative_startup_spelling_and_tracks_document_switches()
     -> Result<(), Box<dyn Error>> {
         let scratch = Scratch::new()?;

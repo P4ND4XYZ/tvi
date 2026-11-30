@@ -10,6 +10,24 @@ pub(crate) struct CursorCell {
     pub source: SourceSpan,
     pub search_start: usize,
     pub search_end: usize,
+    pub whitespace: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CursorPoint {
+    source: SourceSpan,
+    // Only row-edge motions specify an exact display cell. Other motions
+    // resolve the source span to its first cell, even for an expanded tab.
+    search_start: Option<usize>,
+}
+
+impl CursorCell {
+    fn point(&self) -> CursorPoint {
+        CursorPoint {
+            source: self.source,
+            search_start: None,
+        }
+    }
 }
 
 /// Selectable graphemes in visual order, with a separate source-order index
@@ -27,25 +45,38 @@ impl CursorGrid {
         Self { cells, by_source }
     }
 
-    fn index(&self, source: SourceSpan) -> Option<usize> {
-        let index = self
+    fn index(&self, point: CursorPoint) -> Option<usize> {
+        let first = self
             .by_source
-            .partition_point(|&i| self.cells[i].source < source);
-        self.by_source
-            .get(index)
+            .partition_point(|&i| self.cells[i].source < point.source);
+        let mut candidates = self.by_source[first..]
+            .iter()
             .copied()
-            .filter(|&i| self.cells[i].source == source)
+            .take_while(|&i| self.cells[i].source == point.source);
+        let first = candidates.next()?;
+        let Some(search_start) = point.search_start else {
+            return Some(first);
+        };
+        if self.cells[first].search_start == search_start {
+            Some(first)
+        } else {
+            candidates
+                .find(|&i| self.cells[i].search_start == search_start)
+                .or(Some(first))
+        }
     }
 
-    pub(crate) fn at_source(&self, source: SourceSpan) -> Option<CursorCell> {
-        self.index(source).map(|i| self.cells[i])
+    fn source_index(&self, start: usize) -> usize {
+        self.by_source
+            .partition_point(|&i| self.cells[i].source.start < start)
+    }
+
+    fn source_cell(&self, index: usize) -> Option<CursorCell> {
+        self.by_source.get(index).map(|&i| self.cells[i])
     }
 
     pub(crate) fn on_source_line(&self, start: usize, end: usize) -> Option<CursorCell> {
-        let index = self
-            .by_source
-            .partition_point(|&i| self.cells[i].source.start < start);
-        let cell = self.cells[*self.by_source.get(index)?];
+        let cell = self.source_cell(self.source_index(start))?;
         (cell.source.start < end).then_some(cell)
     }
 
@@ -75,6 +106,18 @@ impl CursorGrid {
                         .copied()
                 }
             }
+            Motion::RowStart | Motion::RowEnd => {
+                let cells = self.in_rows(point.row, point.row + 1);
+                let target = if motion == Motion::RowStart {
+                    cells.iter().find(|cell| !cell.whitespace)
+                } else {
+                    cells.last()
+                };
+                if target.is_some() {
+                    *column = None;
+                }
+                target.copied()
+            }
             Motion::LineUp | Motion::LineDown => {
                 let column = *column.get_or_insert(point.left);
                 let mut row = point.row;
@@ -103,40 +146,63 @@ impl CursorGrid {
     }
 }
 
+enum Selection {
+    Character(SourceSpan),
+    Line(SourceSpan),
+}
+
 #[derive(Default)]
 pub(super) struct Cursor {
-    point: Option<SourceSpan>,
-    anchor: Option<SourceSpan>,
+    point: Option<CursorPoint>,
+    selection: Option<Selection>,
     column: Option<usize>,
     follow: bool,
 }
 
 impl App {
     pub(crate) fn cursor_source(&self) -> Option<SourceSpan> {
-        self.cursor.point
+        Some(self.cursor.point?.source)
+    }
+
+    pub(crate) fn cursor_cell(&self, grid: &CursorGrid) -> Option<CursorCell> {
+        grid.index(self.cursor.point?).map(|i| grid.cells[i])
+    }
+
+    pub(crate) fn visual_line(&self) -> bool {
+        matches!(self.cursor.selection, Some(Selection::Line(_)))
     }
 
     pub(crate) fn visual_source(&self) -> Option<SourceSpan> {
         if self.mode != Mode::Visual {
             return None;
         }
-        Some(self.cursor.anchor?.cover(self.cursor.point?))
+        let point = self.cursor_source()?;
+        Some(match *self.cursor.selection.as_ref()? {
+            Selection::Character(anchor) => anchor.cover(point),
+            Selection::Line(anchor) => {
+                anchor.cover(self.document.markdown()?.source_line(point.start))
+            }
+        })
     }
 
-    pub(super) fn begin_visual(&mut self, rows: &impl ViewRows) {
+    pub(super) fn begin_visual(&mut self, rows: &impl ViewRows, line: bool) {
         self.sync_cursor(rows);
-        if let Some(point) = self.cursor.point
-            && let Some(cell) = rows.cursor_grid().and_then(|grid| grid.at_source(point))
+        if let Some(cell) = rows.cursor_grid().and_then(|grid| self.cursor_cell(grid))
+            && let Some(markdown) = self.document.markdown()
             && (self.viewport.top..self.viewport.top + self.viewport.height).contains(&cell.row)
         {
-            self.cursor.anchor = Some(point);
+            self.cursor.selection = Some(if line {
+                Selection::Line(markdown.source_line(cell.source.start))
+            } else {
+                Selection::Character(cell.source)
+            });
             self.cursor.follow = true;
             self.mode = Mode::Visual;
         }
     }
 
     pub(super) fn end_visual(&mut self) {
-        self.cursor.anchor = None;
+        self.cursor.selection = None;
         self.mode = Mode::Normal;
     }
 
@@ -150,7 +216,7 @@ impl App {
         {
             return;
         }
-        if let Some(cell) = self.cursor.point.and_then(|point| grid.at_source(point)) {
+        if let Some(cell) = self.cursor_cell(grid) {
             if self.cursor.follow {
                 self.reveal_cursor(cell.row, rows);
             }
@@ -170,8 +236,25 @@ impl App {
             // Documents consisting only of images can still scroll by line.
             return false;
         }
-        let next = if let Some(index) = self.cursor.point.and_then(|point| grid.index(point)) {
-            grid.step(index, motion, &mut self.cursor.column)
+        let row_edge = matches!(motion, Motion::RowStart | Motion::RowEnd);
+        let source_vertical =
+            self.visual_line() && matches!(motion, Motion::LineUp | Motion::LineDown);
+        let next = if source_vertical {
+            // The source endpoint survives display changes, including when
+            // a Mermaid image replaces the code containing the cursor.
+            self.cursor_source()
+                .and_then(|point| self.move_source_line(grid, point.start, motion))
+        } else if let Some(index) = self.cursor.point.and_then(|point| grid.index(point)) {
+            if row_edge
+                && !(self.viewport.top..self.viewport.top + self.viewport.height)
+                    .contains(&grid.cells[index].row)
+            {
+                None
+            } else {
+                grid.step(index, motion, &mut self.cursor.column)
+            }
+        } else if row_edge {
+            None
         } else {
             let row = self.viewport.top;
             if motion == Motion::LineUp || motion == Motion::CharacterLeft {
@@ -186,11 +269,33 @@ impl App {
             }
         };
         if let Some(cell) = next {
-            self.cursor.point = Some(cell.source);
+            self.cursor.point = Some(CursorPoint {
+                source: cell.source,
+                search_start: row_edge.then_some(cell.search_start),
+            });
             self.cursor.follow = true;
             self.reveal_cursor(cell.row, rows);
         }
         true
+    }
+
+    fn move_source_line(
+        &mut self,
+        grid: &CursorGrid,
+        byte: usize,
+        motion: Motion,
+    ) -> Option<CursorCell> {
+        let markdown = self.document.markdown()?;
+        let line = markdown.source_line(byte);
+        let target = if motion == Motion::LineUp {
+            let before = grid.source_cell(grid.source_index(line.start).checked_sub(1)?)?;
+            let previous = markdown.source_line(before.source.start);
+            grid.on_source_line(previous.start, previous.end)?
+        } else {
+            grid.source_cell(grid.source_index(line.end))?
+        };
+        self.cursor.column = None;
+        Some(target)
     }
 
     fn reveal_cursor(&mut self, row: usize, rows: &impl ViewRows) {
@@ -205,7 +310,7 @@ impl App {
 
     pub(super) fn place_visible_cursor(&mut self, grid: &CursorGrid, last: bool) {
         let cells = grid.in_rows(self.viewport.top, self.viewport.top + self.viewport.height);
-        self.cursor.point = if last { cells.last() } else { cells.first() }.map(|cell| cell.source);
+        self.cursor.point = if last { cells.last() } else { cells.first() }.map(CursorCell::point);
         self.cursor.column = None;
         self.cursor.follow = true;
     }
@@ -216,7 +321,7 @@ impl App {
         let hit = cells
             .iter()
             .find(|cell| (cell.search_start..cell.search_end).contains(&offset));
-        self.cursor.point = hit.or_else(|| cells.first()).map(|cell| cell.source);
+        self.cursor.point = hit.or_else(|| cells.first()).map(CursorCell::point);
         self.cursor.column = None;
         // On reflow the existing search anchor controls the viewport, including for
         // matches on synthetic text with no corresponding cursor position.
@@ -225,12 +330,200 @@ impl App {
 
     pub(crate) fn place_line_cursor(&mut self, cell: Option<CursorCell>) {
         if self.mode != Mode::Visual || cell.is_some() {
-            self.cursor.point = cell.map(|cell| cell.source);
+            self.cursor.point = cell.as_ref().map(CursorCell::point);
         }
         self.cursor.column = None;
         // Do not overwrite the explicitly centered viewport (e.g. an image row).
         self.cursor.follow = cell.is_some_and(|cell| {
             (self.viewport.top..self.viewport.top + self.viewport.height).contains(&cell.row)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::Action,
+        markdown::{MarkdownRenderer, tui_markdown::TuiMarkdown},
+        terminal::ImageMode,
+        ui::layout::Layout,
+    };
+
+    fn viewer(source: &str, layout: &Layout<'_>) -> App {
+        let mut app = App::from_test_markdown("test.md".into(), source.into());
+        app.reflow(layout, layout.len());
+        app
+    }
+
+    #[test]
+    fn row_edges_stay_on_the_current_wrapped_row_and_move_only_the_visual_head() {
+        let source = "`abcdef  太z`";
+        let document = TuiMarkdown.render(source, 6);
+        let layout = Layout::new(&document);
+        let mut app = viewer(source, &layout);
+        let span = |start, end| Some(SourceSpan { start, end });
+        for (action, cursor, selection) in [
+            (Action::Move(Motion::LineDown), span(7, 8), None),
+            (Action::Move(Motion::RowStart), span(9, 12), None),
+            (Action::Move(Motion::RowEnd), span(12, 13), None),
+            (Action::StartVisual, span(12, 13), span(12, 13)),
+            (Action::Move(Motion::RowStart), span(9, 12), span(9, 13)),
+            (Action::Move(Motion::RowEnd), span(12, 13), span(12, 13)),
+        ] {
+            app.apply(action, &layout, "");
+            assert_eq!(app.cursor_source(), cursor, "{action:?}");
+            assert_eq!(app.visual_source(), selection, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn row_edges_skip_generated_table_borders() {
+        let source = "| 太 | xy |\n| --- | --- |";
+        let document = TuiMarkdown.render(source, 30);
+        let layout = Layout::new(&document);
+        let mut app = viewer(source, &layout);
+        for (motion, expected) in [(Motion::RowEnd, "y"), (Motion::RowStart, "太")] {
+            app.apply(Action::Move(motion), &layout, "");
+            let cell = app.cursor_source().unwrap();
+            assert_eq!(&source[cell.start..cell.end], expected);
+        }
+    }
+
+    #[test]
+    fn whitespace_only_row_has_an_end_but_no_nonblank_start() {
+        let source = "`\tz`";
+        let document = TuiMarkdown.render(source, 2);
+        let layout = Layout::new(&document);
+        let grid = layout.cursor_grid().unwrap();
+        let mut app = viewer(source, &layout);
+        for motion in [Motion::RowEnd, Motion::RowStart] {
+            app.apply(Action::Move(motion), &layout, "");
+            let cell = app.cursor_cell(grid).unwrap();
+            assert_eq!((cell.row, cell.left), (0, 1), "{motion:?}");
+            assert_eq!(&source[cell.source.start..cell.source.end], "\t");
+        }
+    }
+
+    #[test]
+    fn row_end_stays_on_the_wrapped_row_even_when_the_tab_started_earlier() {
+        let source = "| abc | `a\tz` |\n| --- | --- |";
+        let document = TuiMarkdown.render(source, 11);
+        let layout = Layout::new(&document);
+        let grid = layout.cursor_grid().unwrap();
+        let mut app = viewer(source, &layout);
+        for (motion, column, expected) in [
+            (Motion::LineDown, 2, "c"),
+            (Motion::RowEnd, 8, "\t"),
+            (Motion::RowStart, 2, "c"),
+        ] {
+            app.apply(Action::Move(motion), &layout, "");
+            let cell = app.cursor_cell(grid).unwrap();
+            assert_eq!((cell.row, cell.left), (2, column), "{motion:?}");
+            assert_eq!(&source[cell.source.start..cell.source.end], expected);
+        }
+    }
+
+    #[test]
+    fn line_selection_walks_source_lines_even_on_the_same_display_row() {
+        let source = "before\n\nabcdefgh\nnext\n\nlast";
+        let document = TuiMarkdown.render(source, 6);
+        let layout = Layout::new(&document);
+        let grid = layout.cursor_grid().unwrap();
+        let mut app = viewer(source, &layout);
+        let coordinates = |app: &App| {
+            app.document()
+                .markdown()
+                .unwrap()
+                .source_coordinates(app.visual_source().unwrap())
+        };
+
+        app.apply(Action::Move(Motion::LineDown), &layout, "");
+        app.apply(Action::Move(Motion::LineDown), &layout, "");
+        app.apply(Action::StartVisualLine, &layout, "");
+        assert!(app.visual_line());
+        assert_eq!(coordinates(&app), [(3, 1), (4, 1)]);
+        let folded = app.cursor_cell(grid).unwrap();
+        assert_eq!(&source[folded.source.start..folded.source.end], "g");
+        app.apply(Action::Move(Motion::LineDown), &layout, "");
+        let next = app.cursor_cell(grid).unwrap();
+        assert_eq!(&source[next.source.start..next.source.end], "n");
+        assert_eq!(next.row, folded.row);
+        assert_eq!(coordinates(&app), [(3, 1), (5, 1)]);
+        for (motion, expected) in [
+            (Motion::LineDown, [(3, 1), (6, 5)]),
+            (Motion::LineUp, [(3, 1), (5, 1)]),
+            (Motion::LineUp, [(3, 1), (4, 1)]),
+            (Motion::LineUp, [(1, 1), (4, 1)]),
+        ] {
+            app.apply(Action::Move(motion), &layout, "");
+            assert_eq!(coordinates(&app), expected);
+        }
+    }
+
+    #[test]
+    fn line_selection_moves_in_source_order_after_mermaid_becomes_an_image() {
+        let source = "Before\n\n```mermaid\nflowchart TD\n A --> B\n```\n\nAfter\n";
+        let resources = TuiMarkdown.resources(source);
+        let code = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, None)]);
+        let code = Layout::new(&code);
+        let diagram = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, Some(0))]);
+        let images = [Some(image::DynamicImage::new_rgb8(10, 40))];
+        let image = Layout::with_images(
+            &diagram,
+            40,
+            &images,
+            ImageMode::Kitty {
+                cell_width: 10,
+                cell_height: 20,
+            },
+        );
+        let coordinates = |app: &App| {
+            app.document()
+                .markdown()
+                .unwrap()
+                .source_coordinates(app.visual_source().unwrap())
+        };
+
+        for (motion, character, expected) in [
+            (Motion::LineUp, "B", [(1, 1), (5, 1)]),
+            (Motion::LineDown, "A", [(4, 1), (9, 1)]),
+        ] {
+            let mut app = viewer(source, &code);
+            app.place_line_cursor(code.cursor_for_source_line(3));
+            app.apply(Action::StartVisualLine, &code, "");
+            let selected_point = app.cursor_source().unwrap();
+            assert_eq!(coordinates(&app), [(4, 1), (5, 1)]);
+            app.reflow(&image, image.len());
+            assert!(app.cursor_cell(image.cursor_grid().unwrap()).is_none());
+            assert_eq!(app.cursor_source(), Some(selected_point));
+            assert_eq!(coordinates(&app), [(4, 1), (5, 1)]);
+
+            app.apply(Action::Move(motion), &image, "");
+            let point = app.cursor_source().unwrap();
+            assert_eq!(&source[point.start..point.end], character);
+            assert_eq!(coordinates(&app), expected);
+            app.apply(Action::Move(motion), &image, "");
+            assert_eq!(app.cursor_source(), Some(point));
+            assert_eq!(coordinates(&app), expected);
+        }
+    }
+
+    #[test]
+    fn a_document_without_a_selectable_character_stays_normal() {
+        let source = "";
+        let document = TuiMarkdown.render(source, 20);
+        let layout = Layout::new(&document);
+        let mut app = viewer(source, &layout);
+        for action in [
+            Action::StartVisualLine,
+            Action::Move(Motion::RowStart),
+            Action::Move(Motion::RowEnd),
+        ] {
+            app.apply(action, &layout, "");
+            assert_eq!(app.mode(), Mode::Normal);
+            assert!(app.cursor_source().is_none());
+            assert!(app.visual_source().is_none());
+        }
     }
 }

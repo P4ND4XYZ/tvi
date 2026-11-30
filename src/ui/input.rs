@@ -110,6 +110,13 @@ const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
     ),
     (&[Chord::plain(Right)], Action::Move(Motion::CharacterRight)),
     (&[Chord::plain(Char('v'))], Action::StartVisual),
+    (&[Chord::plain(Char('V'))], Action::StartVisualLine),
+];
+
+// Optional in both body modes: an existing Lua mapping may override either key.
+const MARKDOWN_ROW_EDGE_BINDINGS: &[(&[Chord], Action)] = &[
+    (&[Chord::plain(Char('^'))], Action::Move(Motion::RowStart)),
+    (&[Chord::plain(Char('$'))], Action::Move(Motion::RowEnd)),
 ];
 
 const VISUAL_BINDINGS: &[(&[Chord], Action)] = &[
@@ -283,7 +290,12 @@ impl Keymap {
                 _ if markdown => (NORMAL_BINDINGS, MARKDOWN_BINDINGS),
                 _ => (NORMAL_BINDINGS, &[][..]),
             };
-            for &(sequence, action) in builtins.iter().chain(additions) {
+            let row_edges = if markdown {
+                MARKDOWN_ROW_EDGE_BINDINGS
+            } else {
+                &[]
+            };
+            for &(sequence, action) in builtins.iter().chain(additions).chain(row_edges) {
                 if keys.len() <= sequence.len()
                     && keys
                         .iter()
@@ -716,6 +728,92 @@ mod tests {
                 .dispatch_body(key, Mode::Normal, false, false, &map)
                 .map(|d| d.action),
             Some(InputAction::Lua(3)),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_row_edge_and_line_selection_keys_are_scoped() {
+        let keymap = Keymap::default();
+        let mut input = Input::default();
+        for (ch, action) in [
+            ('^', Action::Move(Motion::RowStart)),
+            ('$', Action::Move(Motion::RowEnd)),
+            ('V', Action::StartVisualLine),
+        ] {
+            for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                let key = KeyEvent::new(Char(ch), modifiers);
+                for (mode, markdown, expected) in [
+                    (Mode::Normal, true, Some(action)),
+                    (Mode::Visual, true, (ch != 'V').then_some(action)),
+                    (Mode::Normal, false, None),
+                    (Mode::Command, true, Some(Action::Insert(ch))),
+                    (
+                        Mode::Search(Direction::Forward),
+                        true,
+                        Some(Action::Insert(ch)),
+                    ),
+                ] {
+                    assert_eq!(
+                        input
+                            .dispatch_body(key, mode, false, markdown, &keymap)
+                            .map(|dispatch| dispatch.action),
+                        expected.map(InputAction::Builtin),
+                        "{ch}, {modifiers:?}, {mode:?}, markdown={markdown}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_markdown_keys_preserve_lua_overrides_and_prefixes() -> Result<(), String> {
+        let mut keymap = Keymap::default();
+        keymap.register(KeymapMode::Normal, "<S-v>", 1, None)?;
+        assert!(keymap.register(KeymapMode::Normal, "V", 2, None).is_err());
+        keymap.register(KeymapMode::Normal, "$", 3, None)?;
+        keymap.register(KeymapMode::Visual, "^", 4, None)?;
+        keymap.register(KeymapMode::Visual, "^x", 5, None)?;
+        let mut input = Input::default();
+        for (ch, mode, markdown, expected) in [
+            ('V', Mode::Normal, true, InputAction::Lua(1)),
+            ('V', Mode::Normal, false, InputAction::Lua(1)),
+            ('$', Mode::Normal, true, InputAction::Lua(3)),
+        ] {
+            assert_eq!(
+                input
+                    .dispatch_body(
+                        KeyEvent::new(Char(ch), KeyModifiers::SHIFT),
+                        mode,
+                        false,
+                        markdown,
+                        &keymap,
+                    )
+                    .map(|dispatch| dispatch.action),
+                Some(expected),
+            );
+        }
+
+        let start = Instant::now();
+        let caret = KeyEvent::new(Char('^'), KeyModifiers::NONE);
+        assert_eq!(
+            input.dispatch_at(caret, Mode::Visual, false, &keymap, start),
+            None,
+        );
+        assert_eq!(
+            input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
+            Some(InputAction::VisualLua(4)),
+        );
+        assert_eq!(
+            input.dispatch_at(caret, Mode::Visual, false, &keymap, start),
+            None,
+        );
+        let x = KeyEvent::new(Char('x'), KeyModifiers::NONE);
+        assert_eq!(
+            input
+                .dispatch_at(x, Mode::Visual, false, &keymap, start)
+                .map(|d| d.action),
+            Some(InputAction::VisualLua(5)),
         );
         Ok(())
     }
