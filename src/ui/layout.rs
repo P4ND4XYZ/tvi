@@ -331,6 +331,7 @@ impl<'a> Layout<'a> {
         body: Rect,
         top: usize,
         left: u16,
+        overlay: Option<Rect>,
     ) -> impl Iterator<Item = &PlacedImage> {
         let first = self.images.partition_point(|image| image.rows.end <= top);
         self.images[first..]
@@ -339,6 +340,21 @@ impl<'a> Layout<'a> {
                 !body.is_empty() && image.rows.start < top + usize::from(body.height)
             })
             .filter(move |image| image.visible_at_columns(left, body.width))
+            .filter(move |image| {
+                // The first placeholder may contain a Kitty upload command. Hiding
+                // an intersecting tile before drawing keeps it eligible for upload
+                // when the overlay moves, instead of overwriting the command later.
+                !overlay.is_some_and(|overlay| {
+                    let overlap = body.intersection(overlay);
+                    !overlap.is_empty()
+                        && image.rows.start < top + usize::from(overlap.bottom() - body.y)
+                        && top + usize::from(overlap.top() - body.y) < image.rows.end
+                        && image.visible_at_columns(
+                            left.saturating_add(overlap.x - body.x),
+                            overlap.width,
+                        )
+                })
+            })
     }
 
     pub(crate) fn pdf_row(&self, from_top: f64) -> usize {
@@ -394,16 +410,28 @@ impl<'a> Layout<'a> {
         (body, left)
     }
 
+    #[cfg(test)]
     pub fn pdf_transfer_pending(&self, body: Rect, top: usize, center: f64) -> bool {
+        self.pdf_transfer_pending_with_overlay(body, top, center, None)
+    }
+
+    pub fn pdf_transfer_pending_with_overlay(
+        &self,
+        body: Rect,
+        top: usize,
+        center: f64,
+        overlay: Option<Rect>,
+    ) -> bool {
         let (body, left) = self.image_viewport(body, center);
         self.pdf_raster.is_some()
             && self
-                .visible_images(body, top, left)
+                .visible_images(body, top, left, overlay)
                 .any(|image| image.transmitted_id().is_none())
     }
 
+    #[cfg(test)]
     pub fn draw_images(&self, frame: &mut Frame<'_>, body: Rect, top: usize) {
-        self.draw_images_at(frame, body, top, 0.5);
+        self.draw_images_at(frame, body, top, 0.5, None);
     }
 
     pub(crate) fn draw_images_at(
@@ -412,10 +440,11 @@ impl<'a> Layout<'a> {
         body: Rect,
         top: usize,
         center: f64,
+        overlay: Option<Rect>,
     ) {
         let (body, left) = self.image_viewport(body, center);
         let mut new_tiles = 0;
-        for image in self.visible_images(body, top, left) {
+        for image in self.visible_images(body, top, left, overlay) {
             if self.pdf_raster.is_some() && image.transmitted_id().is_none() {
                 if new_tiles == PDF_TILES_PER_FRAME {
                     continue;
@@ -641,7 +670,7 @@ mod tests {
         // Right-aligned viewport starts at raster column 86, inside the
         // first tile. The next tile must restart at its own column zero.
         let right = layout.pdf_pan_x(85, 0.5, i64::MAX);
-        terminal.draw(|frame| layout.draw_images_at(frame, body, 2, right))?;
+        terminal.draw(|frame| layout.draw_images_at(frame, body, 2, right, None))?;
         let buffer = terminal.backend().buffer();
         let (_, first_marks) = buffer[(1, 1)]
             .symbol()
@@ -660,6 +689,39 @@ mod tests {
         }
         assert_eq!(layout.transmitted_ids().count(), 2);
         assert!(!layout.pdf_transfer_pending(body, 2, right));
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_defers_only_intersecting_kitty_tiles_without_losing_their_upload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let geometry = PdfGeometry {
+            columns: 162,
+            cell_width: 2,
+            cell_height: 4,
+        };
+        let pixels = image::DynamicImage::new_rgb8(30, 30);
+        let layout =
+            Layout::pdf_page(&pixels, 1.0, geometry, 1.0, |_| {}).ok_or("no PDF layout")?;
+        let body = Rect::new(1, 1, 162, 3);
+        let overlay = Some(Rect::new(1, 1, 3, 2));
+        let mut terminal = Terminal::new(TestBackend::new(164, 5))?;
+        terminal.draw(|frame| layout.draw_images_at(frame, body, 0, 0.5, overlay))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 1)].symbol(), " ");
+        assert!(buffer[(129, 1)].symbol().contains('\u{10eeee}'));
+        assert_eq!(layout.transmitted_ids().count(), 1);
+        assert!(!layout.pdf_transfer_pending_with_overlay(body, 0, 0.5, overlay));
+        assert!(layout.pdf_transfer_pending(body, 0, 0.5));
+        terminal.draw(|frame| layout.draw_images_at(frame, body, 0, 0.5, None))?;
+        assert!(
+            terminal.backend().buffer()[(1, 1)]
+                .symbol()
+                .contains("a=T,U=1")
+        );
+        assert_eq!(layout.transmitted_ids().count(), 2);
         Ok(())
     }
 

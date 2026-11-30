@@ -4,6 +4,7 @@ local suites = {
   "plugins.tests.dracula_test",
   "plugins.tests.follow_test",
   "plugins.tests.pdf_zoom_test",
+  "plugins.tests.pi_test",
 }
 
 for _, name in ipairs(suites) do

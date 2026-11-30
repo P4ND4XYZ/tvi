@@ -23,6 +23,10 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    fn leave_visual(&self, view: u64) -> Result<bool, String> {
+        self.document(view).map(|_| false)
+    }
+
     fn cursor_position(&self, _view: u64) -> Result<Option<Position>, String> {
         Ok(None)
     }
@@ -446,6 +450,107 @@ fn plugin_tests() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn leave_visual_reports_a_closed_view_as_a_lua_error() -> mlua::Result<()> {
+    let host = Rc::new(TestHost::default());
+    let (runtime, diagnostic) = Runtime::with_defaults(host.clone());
+    assert_eq!(diagnostic, None);
+    runtime
+        .lua
+        .load("view = tvi.ui.current_view(); assert(not view:leave_visual())")
+        .exec()?;
+    host.closed.set(true);
+    runtime
+        .lua
+        .load(
+            r#"
+        local ok, err = pcall(function() view:leave_visual() end)
+        assert(not ok and tostring(err):find("view is closed", 1, true))
+    "#,
+        )
+        .exec()
+}
+
+#[test]
+fn overlay_handles_are_independent_of_the_float_and_expire_on_close() -> mlua::Result<()> {
+    use ratatui::layout::Rect;
+
+    let (runtime, diagnostic) = Runtime::with_defaults(Rc::new(TestHost::default()));
+    assert_eq!(diagnostic, None);
+    runtime
+        .lua
+        .load(
+            r#"
+        overlay = tvi.ui.open_overlay({ lines = {"日本語", "next"} })
+        assert(not pcall(tvi.ui.open_overlay, {}))
+        assert(not pcall(function() overlay:update({ anchor = "top_left", lines = {1} }) end))
+        local float = tvi.ui.current_view():open_float({})
+        float:close()
+    "#,
+        )
+        .exec()?;
+    let bounds = Rect::new(2, 3, 20, 6);
+    assert_eq!(
+        runtime.overlay().map(|overlay| overlay.area(bounds)),
+        Some(Rect::new(14, 3, 8, 3))
+    );
+    runtime
+        .lua
+        .load(
+            r#"
+        overlay:update({ anchor = "bottom_left", border = false, lines = {"a"} })
+    "#,
+        )
+        .exec()?;
+    assert_eq!(
+        runtime.overlay().map(|overlay| overlay.area(bounds)),
+        Some(Rect::new(2, 8, 1, 1))
+    );
+    runtime
+        .lua
+        .load(
+            r#"
+        overlay:close()
+        local replacement = tvi.ui.open_overlay({ anchor = "bottom_right", title = "x" })
+        overlay:close()
+        assert(not pcall(function() overlay:update({}) end))
+        replacement:update({ title = "" })
+    "#,
+        )
+        .exec()?;
+    assert_eq!(
+        runtime.overlay().map(|overlay| overlay.area(bounds)),
+        Some(Rect::new(19, 7, 3, 2))
+    );
+    Ok(())
+}
+
+#[test]
+fn json_structures_round_trip_and_invalid_values_are_rejected() -> mlua::Result<()> {
+    let (runtime, diagnostic) = Runtime::with_defaults(Rc::new(TestHost::default()));
+    assert_eq!(diagnostic, None);
+    runtime
+        .lua
+        .load(
+            r##"
+        local json = tvi.json
+        local wire = [[{"data":["字\n\t\"\\",null,[],{}],"done":true}]]
+        local parsed = json.decode(wire)
+        assert(parsed.data[1] == "字\n\t\"\\")
+        assert(parsed.data[2] == json.null and parsed.done)
+        assert(json.encode(parsed) == wire)
+        assert(not pcall(json.decode, "{}\n{}"))
+        assert(not pcall(json.decode, string.char(34, 255, 34)))
+        assert(not pcall(json.encode, { "a", [3] = "b" }))
+        assert(not pcall(json.encode, { "a", field = true }))
+        local cycle = {}
+        cycle[1] = cycle
+        assert(not pcall(json.encode, cycle))
+    "##,
+        )
+        .exec()
+}
+
+#[test]
 fn config_relative_module_can_register_a_mapping_that_uses_a_captured_view()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = Scratch::new()?;
@@ -628,7 +733,11 @@ fn process_distinguishes_missing_executable_invalid_cwd_and_nonzero_exit()
             r#"
         local result, err = tvi.process.run(missing, {})
         assert(result == nil and err.kind == "not_found")
+        result, err = tvi.process.spawn(missing)
+        assert(result == nil and err.kind == "not_found")
         result, err = tvi.process.run(exe, { cwd = bad_cwd })
+        assert(result == nil and err.kind == "cwd")
+        result, err = tvi.process.spawn(exe, { cwd = bad_cwd })
         assert(result == nil and err.kind == "cwd")
         result, err = tvi.process.run(exe, { args = { "--tvi-invalid-argument" } })
         assert(result and not result.ok and result.code ~= 0 and err == nil)

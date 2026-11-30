@@ -14,6 +14,9 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::logging::{self, Level};
 
+#[cfg(unix)]
+mod unix;
+
 pub type Screen = Terminal<CrosstermBackend<Stdout>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,9 +187,16 @@ pub fn with_screen(run: impl FnOnce(&mut Screen, &mut Input) -> io::Result<()>) 
         return Err(io::Error::other("interactive terminal required"));
     }
 
+    // Install before enabling raw mode, and keep the handlers through restoration.
+    #[cfg(unix)]
+    let shutdown = unix::ShutdownSignals::install()?;
     let mut restore = Restore::default();
     let mut diagnostic = None;
     let result = (|| {
+        #[cfg(unix)]
+        if shutdown.requested() {
+            return Ok(());
+        }
         restore.raw = true;
         check(terminal::enable_raw_mode(), "enable_raw_mode", None, "exit")?;
         let mut output = io::stdout();
@@ -206,8 +216,16 @@ pub fn with_screen(run: impl FnOnce(&mut Screen, &mut Input) -> io::Result<()>) 
             "exit",
         )?;
         let mut input = Input::new();
+        #[cfg(unix)]
+        {
+            input.shutdown = Some(shutdown.flag());
+        }
         restore.image_mode = Some(input.image_mode());
-        let result = run(&mut screen, &mut input);
+        let result = if input.exit_requested() {
+            Ok(())
+        } else {
+            run(&mut screen, &mut input)
+        };
         diagnostic = Some(input.image_mode());
         result
     })();
@@ -229,6 +247,8 @@ pub fn with_screen(run: impl FnOnce(&mut Screen, &mut Input) -> io::Result<()>) 
 }
 
 pub struct Input {
+    #[cfg(unix)]
+    shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(windows)]
     console: Option<windows::ConsoleInput>,
 }
@@ -236,6 +256,8 @@ pub struct Input {
 impl Input {
     fn new() -> Self {
         let input = Self {
+            #[cfg(unix)]
+            shutdown: None,
             #[cfg(windows)]
             console: windows::ConsoleInput::probe(),
         };
@@ -284,13 +306,30 @@ impl Input {
         self.poll_key_for(Duration::from_millis(100))
     }
 
+    pub fn exit_requested(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn poll_key_for(&mut self, timeout: Duration) -> io::Result<Option<KeyEvent>> {
         let mode = Some(self.image_mode());
         #[cfg(windows)]
         if let Some(console) = &mut self.console {
             return check(console.poll_key(timeout), "input", mode, "exit");
         }
-        check(poll_key(timeout), "input", mode, "exit")
+        let key = poll_key(timeout);
+        if self.exit_requested() {
+            return Ok(None);
+        }
+        check(key, "input", mode, "exit")
     }
 }
 

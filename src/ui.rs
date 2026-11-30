@@ -2,6 +2,7 @@ pub mod float;
 mod images;
 pub mod input;
 pub mod layout;
+pub mod overlay;
 
 use ratatui::{
     Frame,
@@ -45,6 +46,7 @@ pub fn draw(
     app: &App,
     layout: &Layout<'_>,
     float_active: bool,
+    overlay_area: Option<Rect>,
     scheme: &Colorscheme,
 ) {
     let area = frame.area();
@@ -77,11 +79,11 @@ pub fn draw(
         highlight(frame, app, body, layout, scheme);
         highlight_visual(frame, app, body, layout);
         if !float_active {
-            if let Some(pdf) = app.document().as_pdf() {
-                layout.draw_images_at(frame, body, app.top_row(), pdf.center_x());
-            } else {
-                layout.draw_images(frame, body, app.top_row());
-            }
+            let center = app
+                .document()
+                .as_pdf()
+                .map_or(0.5, crate::app::PdfDocument::center_x);
+            layout.draw_images_at(frame, body, app.top_row(), center, overlay_area);
         }
     }
     let status = Rect::new(area.x, body.bottom(), area.width, 1);
@@ -297,7 +299,7 @@ mod tests {
                 &layout,
                 usize::from(body_area(frame.area(), app.mode()).height),
             );
-            draw(frame, app, &layout, false, &Colorscheme::default());
+            draw(frame, app, &layout, false, None, &Colorscheme::default());
         })?;
         Ok(())
     }
@@ -371,7 +373,7 @@ mod tests {
             40,
             "/find".chars().map(Char).chain([Enter]),
         );
-        terminal.draw(|frame| draw(frame, &app, &layout, false, &scheme))?;
+        terminal.draw(|frame| draw(frame, &app, &layout, false, None, &scheme))?;
         let buffer = terminal.backend().buffer();
 
         assert_eq!(buffer[(9, 23)].bg, Color::Green);
@@ -390,7 +392,7 @@ mod tests {
         assert_eq!(buffer[(0, row("graph TD"))].bg, Color::Reset);
 
         press(&mut input, &mut app, &doc, 40, [KeyCode::F(1)]);
-        terminal.draw(|frame| draw(frame, &app, &layout, false, &scheme))?;
+        terminal.draw(|frame| draw(frame, &app, &layout, false, None, &scheme))?;
         let buffer = terminal.backend().buffer();
         assert_eq!(
             (buffer[(0, 0)].symbol(), buffer[(0, 0)].fg),
@@ -430,7 +432,7 @@ mod tests {
             if let Some(style) = override_style {
                 scheme.set(Group::Quote, style);
             }
-            terminal.draw(|frame| draw(frame, &app, &layout, false, &scheme))?;
+            terminal.draw(|frame| draw(frame, &app, &layout, false, None, &scheme))?;
             let buffer = terminal.backend().buffer();
             let x = (0..40)
                 .find(|&x| buffer[(x, 0)].symbol() == "N")
@@ -584,7 +586,7 @@ mod tests {
                         &layout,
                         usize::from(body_area(frame.area(), app.mode()).height),
                     );
-                    draw(frame, app, &layout, float, &scheme);
+                    draw(frame, app, &layout, float, None, &scheme);
                 })
                 .map(|_| ())
         };
@@ -695,7 +697,7 @@ mod tests {
                     &layout,
                     usize::from(body_area(frame.area(), app.mode()).height),
                 );
-                draw(frame, &app, &layout, false, &Colorscheme::default());
+                draw(frame, &app, &layout, false, None, &Colorscheme::default());
             })?;
             let buffer = terminal.backend().buffer();
             let y = caption_row.saturating_sub(app.top_row()) as u16;

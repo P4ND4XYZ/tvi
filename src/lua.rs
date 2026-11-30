@@ -22,7 +22,9 @@ use crate::{
 mod colorscheme;
 mod config;
 mod document_handle;
+mod json;
 mod net;
+mod overlay;
 mod process;
 #[cfg(test)]
 mod tests;
@@ -46,6 +48,7 @@ pub trait Host {
     fn document(&self, view: u64) -> Result<Option<DocumentInfo>, String>;
     fn document_path(&self, view: u64) -> Result<PathBuf, String>;
     fn cursor_position(&self, view: u64) -> Result<Option<Position>, String>;
+    fn leave_visual(&self, view: u64) -> Result<bool, String>;
     fn project_root(&self, view: u64, markers: &[String]) -> Result<PathBuf, String>;
     fn links(&self, view: u64) -> Result<Vec<LuaLink>, String>;
     fn resolve_link(&self, view: u64, id: u64) -> Result<PathBuf, String>;
@@ -75,6 +78,8 @@ struct State {
     mappings: RefCell<Vec<RegistryKey>>,
     float: RefCell<Option<ActiveFloat>>,
     listener: RefCell<Option<net::Active>>,
+    overlay: RefCell<Option<overlay::Active>>,
+    children: RefCell<process::Children>,
 }
 
 struct ActiveFloat {
@@ -97,6 +102,8 @@ impl Runtime {
                 mappings: RefCell::default(),
                 float: RefCell::default(),
                 listener: RefCell::default(),
+                overlay: RefCell::default(),
+                children: RefCell::default(),
             }),
             lua: Lua::new(),
         }
@@ -271,8 +278,10 @@ impl Runtime {
             self.lua
                 .create_function(move |_, ()| Ok(live_state(&state)?.host.supports_pdf()))?,
         )?;
+        overlay::install(&self.lua, &ui, Rc::downgrade(&self.state))?;
         tvi.set("ui", ui)?;
-        process::install(&self.lua, &tvi)?;
+        json::install(&self.lua, &tvi)?;
+        process::install(&self.lua, &tvi, Rc::downgrade(&self.state))?;
         net::install(&self.lua, &tvi, Rc::downgrade(&self.state))?;
         colorscheme::install(&self.lua, &tvi, Rc::downgrade(&self.state))?;
         self.lua.globals().set("tvi", tvi)
@@ -465,6 +474,12 @@ struct ViewHandle {
 
 impl UserData for ViewHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("leave_visual", |_, view, ()| {
+            live_state(&view.state)?
+                .host
+                .leave_visual(view.id)
+                .map_err(Error::runtime)
+        });
         methods.add_method("document", |lua, view, ()| {
             document_handle::for_view(lua, view)
         });

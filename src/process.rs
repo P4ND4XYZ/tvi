@@ -6,6 +6,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "process/jobs.rs"]
+pub mod jobs;
+
 pub struct RunError {
     pub kind: &'static str,
     pub source: io::Error,
@@ -21,6 +24,23 @@ fn run_with_path(
     cwd: Option<&Path>,
     search_path: Option<&OsStr>,
 ) -> Result<Output, RunError> {
+    let mut command = command(program, args, cwd, search_path)?;
+    command.stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.output().map_err(spawn_error)
+}
+
+fn command(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    search_path: Option<&OsStr>,
+) -> Result<Command, RunError> {
     let cwd_error = |source| RunError {
         kind: "cwd",
         source,
@@ -42,20 +62,11 @@ fn run_with_path(
     }
     let executable = executable(program, search_path).map_err(spawn_error)?;
     let mut command = Command::new(executable);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+    command.args(args);
     if let Some(cwd) = &cwd {
         command.current_dir(cwd);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command.output().map_err(spawn_error)
+    Ok(command)
 }
 
 fn spawn_error(source: io::Error) -> RunError {

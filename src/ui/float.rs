@@ -212,7 +212,7 @@ impl Float {
     }
 }
 
-fn clear_crossing_graphemes(buffer: &mut Buffer, area: Rect) {
+pub(super) fn clear_crossing_graphemes(buffer: &mut Buffer, area: Rect) {
     let bounds = buffer.area;
     if area.left() == bounds.left() && area.right() == bounds.right() {
         return;
@@ -232,7 +232,7 @@ fn clear_crossing_graphemes(buffer: &mut Buffer, area: Rect) {
     }
 }
 
-fn single_line(text: String) -> String {
+pub(super) fn single_line(text: String) -> String {
     if text.contains(char::is_control) {
         text.replace(char::is_control, " ")
     } else {
@@ -240,13 +240,13 @@ fn single_line(text: String) -> String {
     }
 }
 
-fn cell_width(text: &str) -> u16 {
+pub(super) fn cell_width(text: &str) -> u16 {
     text.graphemes(true).fold(0u16, |width, grapheme| {
         width.saturating_add(grapheme.cell_width())
     })
 }
 
-fn clip(text: &str, mut width: u16) -> &str {
+pub(super) fn clip(text: &str, mut width: u16) -> &str {
     for (start, grapheme) in text.grapheme_indices(true) {
         let cells = grapheme.cell_width();
         if cells > width {
@@ -257,7 +257,7 @@ fn clip(text: &str, mut width: u16) -> &str {
     text
 }
 
-fn draw_row(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
+pub(super) fn draw_row(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
     frame.render_widget(
         Paragraph::new(Line::from(clip(text, area.width))).style(style),
         Rect { height: 1, ..area },

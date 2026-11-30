@@ -34,6 +34,10 @@ mod mermaid;
 mod pdf;
 mod watch;
 
+#[cfg(test)]
+#[path = "../tests/support/fake_pi.rs"]
+mod fake_pi;
+
 const BODY_VIEW: u64 = 1;
 
 struct Session {
@@ -211,7 +215,19 @@ impl Session {
                 source,
                 position: Position::new(position.x - area.x, position.y - area.y),
             });
-        ui::draw(frame, &self.app, layout, float_active, &scheme);
+        let overlay = runtime.overlay();
+        let overlay_area = overlay.as_ref().map(|overlay| overlay.area(body));
+        ui::draw(
+            frame,
+            &self.app,
+            layout,
+            float_active,
+            overlay_area,
+            &scheme,
+        );
+        if let Some(overlay) = overlay {
+            overlay.draw(frame, body, &scheme);
+        }
         self.floats.draw(frame, body, &scheme);
     }
 
@@ -359,6 +375,11 @@ fn require_regular_file(path: &Path) -> io::Result<()> {
 }
 
 impl Host for RefCell<Session> {
+    fn leave_visual(&self, view: u64) -> Result<bool, String> {
+        validate_view(view)?;
+        Ok(self.borrow_mut().app.leave_visual())
+    }
+
     fn cursor_position(&self, view: u64) -> Result<Option<Position>, String> {
         validate_view(view)?;
         let session = self.borrow();
@@ -638,6 +659,9 @@ fn run_app(
         drop(initial.display());
     }
     let session = Rc::new(RefCell::new(initial));
+    if terminal_input.exit_requested() {
+        return Ok(());
+    }
     let (runtime, error) = Runtime::load(session.clone());
     if let Some(error) = error {
         session.borrow_mut().restore_after_init_error(&error);
@@ -646,7 +670,7 @@ fn run_app(
     let mut keys = InputQueue::default();
     let mut reload = watch::Reload::default();
     let mut previous_size = size;
-    while !session.borrow().app.should_quit() {
+    while !terminal_input.exit_requested() && !session.borrow().app.should_quit() {
         let now = Instant::now();
         reload.poll(&mut session.borrow_mut(), now, keys.busy(now));
         run_document(
@@ -702,6 +726,9 @@ fn run_document(
             || state.app.display_epoch() != epoch
     };
     let result = (|| loop {
+        if terminal_input.exit_requested() {
+            return Ok(());
+        }
         let size = terminal::check(screen.size(), "size", Some(image_mode), "exit")?;
         observe_terminal_size(terminal_input, previous_size, size);
         let mode = terminal_input.image_mode();
@@ -729,16 +756,18 @@ fn run_document(
                 .unwrap_or(&blank);
             session.show_display_notice(prepared.as_deref());
             session.draw(frame, layout, runtime);
+            let body = ui::body_area(area, session.app.mode());
             more_tiles = !session.app.help_open()
                 && session.floats.active().is_none()
-                && layout.pdf_transfer_pending(
-                    ui::body_area(area, session.app.mode()),
+                && layout.pdf_transfer_pending_with_overlay(
+                    body,
                     session.app.top_row(),
                     session
                         .app
                         .document()
                         .as_pdf()
                         .map_or(0.5, crate::app::PdfDocument::center_x),
+                    runtime.overlay().map(|overlay| overlay.area(body)),
                 );
         })?;
         // The frame may autoresize after the size read at the top of the loop.
@@ -750,6 +779,9 @@ fn run_document(
                 .filter(|_| session.borrow().pdf_geometry.is_ok()))
             .unwrap_or(&blank);
         loop {
+            if terminal_input.exit_requested() {
+                return Ok(());
+            }
             let key = keys.pop_replayed().map_or_else(
                 || {
                     if more_tiles {
@@ -760,6 +792,9 @@ fn run_document(
                 },
                 |key| Ok(Some(key)),
             )?;
+            if terminal_input.exit_requested() {
+                return Ok(());
+            }
             if frame_stale(
                 screen,
                 terminal_input,
@@ -774,6 +809,10 @@ fn run_document(
             }
             let before = session.borrow().body_uninterrupted();
             let redraw = keys.dispatch(key, session, runtime, layout, search_text);
+            if terminal_input.exit_requested() || session.borrow().app.should_quit() {
+                return Ok(());
+            }
+            let process_redraw = runtime.poll_processes();
             let now = Instant::now();
             let net_redraw = poll_net(session, runtime, now, before);
             if departed(&session.borrow()) {
@@ -806,7 +845,14 @@ fn run_document(
                     return Ok(());
                 }
             }
-            if redraw || reload_redraw || net_redraw || pdf_redraw || resized || more_tiles {
+            if redraw
+                || reload_redraw
+                || net_redraw
+                || process_redraw
+                || pdf_redraw
+                || resized
+                || more_tiles
+            {
                 break;
             }
         }
@@ -826,7 +872,7 @@ fn run_document(
     drop(markdown_layout);
     drop(prepared);
     let mut state = session.borrow_mut();
-    if result.is_err() || departed(&state) {
+    if terminal_input.exit_requested() || result.is_err() || departed(&state) {
         state.pdf.depart(document_id);
         state.clear_markdown();
     } else {
@@ -1075,6 +1121,323 @@ mod tests {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
         }
+    }
+
+    #[test]
+    fn overlay_keeps_network_delivery_and_watched_reload_enabled() -> Result<(), Box<dyn Error>> {
+        use std::{
+            io::Write as _,
+            net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+            thread,
+        };
+
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("watch.md");
+        fs::write(&path, "old")?;
+        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = reserved.local_addr()?;
+        let init = scratch.init(&format!(
+            r#"
+            tvi.ui.open_overlay({{ lines = {{ "non-modal" }} }})
+            assert(tvi.net.listen_local({}, function(line)
+                tvi.ui.notify("received " .. line)
+            end))
+        "#,
+            address.port()
+        ))?;
+        drop(reserved);
+        let session = Rc::new(RefCell::new(Session::new(read_document(&path)?)));
+        let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
+        let mut reload = watch::Reload::default();
+        assert!(!reload.poll(&mut session.borrow_mut(), Instant::now(), false));
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        stream.write_all(b"line\n")?;
+        stream.shutdown(Shutdown::Write)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !poll_net(&session, &runtime, Instant::now(), true) {
+            if Instant::now() >= deadline {
+                return Err("network delivery was not observed".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.borrow().app.notice(), Some("received line"));
+        fs::write(path, "new")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            reload.poll(&mut session.borrow_mut(), Instant::now(), false);
+            if session
+                .borrow()
+                .app
+                .document()
+                .markdown()
+                .is_some_and(|doc| doc.text() == "new")
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("watched reload was not observed".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(runtime.overlay().is_some());
+        assert_eq!(session.borrow().app.mode(), Mode::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn lua_leave_visual_changes_only_selection_and_preserves_the_cursor()
+    -> Result<(), Box<dyn Error>> {
+        use KeyCode::{Char, Esc, F, Right};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("document.md");
+        fs::write(&path, "あいう\n")?;
+        let init = scratch.init(
+            r#"
+            local view = tvi.ui.current_view()
+            for _, mode in ipairs({ "normal", "command", "search" }) do
+                tvi.keymap.set(mode, "<F7>", function()
+                    assert(view:leave_visual() == false)
+                    tvi.ui.notify("unchanged")
+                end)
+            end
+            tvi.keymap.set("visual", "<F7>", function()
+                view:open_float({
+                    lines = {"selection"},
+                    on_key = function(_, key)
+                        if key.name == "Enter" then
+                            assert(view:leave_visual() == true)
+                            assert(view:leave_visual() == false)
+                            tvi.ui.notify("left")
+                        end
+                    end,
+                })
+            end)
+        "#,
+        )?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&path)?)));
+        let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
+        let display = session.borrow_mut().display();
+        let layout = Layout::at_width(&display.document, 30);
+        let mut terminal = Terminal::new(TestBackend::new(30, 6))?;
+        terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
+        let mut keys = InputQueue::default();
+        let mut send = |code| {
+            assert!(keys.dispatch(
+                Some(KeyEvent::new(code, KeyModifiers::NONE)),
+                &session,
+                &runtime,
+                &layout,
+                display.document.search_text(),
+            ));
+        };
+        send(F(7));
+        assert_eq!(session.borrow().app.notice(), Some("unchanged"));
+        for prefix in [':', '/'] {
+            send(Char(prefix));
+            send(Char('x'));
+            let mode = session.borrow().app.mode();
+            send(F(7));
+            assert_eq!(session.borrow().app.mode(), mode);
+            assert_eq!(session.borrow().app.prompt(), "x");
+            assert_eq!(session.borrow().app.notice(), Some("unchanged"));
+            send(Esc);
+        }
+        for visual_key in ['v', 'V'] {
+            send(Char(visual_key));
+            send(Right);
+            assert_eq!(session.borrow().app.mode(), Mode::Visual);
+            assert_eq!(session.borrow().app.visual_line(), visual_key == 'V');
+            let cursor = session.borrow().app.cursor_source();
+            assert!(cursor.is_some());
+            send(F(7));
+            send(KeyCode::Enter);
+            assert_eq!(session.borrow().app.notice(), Some("left"));
+            assert_eq!(session.borrow().app.mode(), Mode::Normal);
+            assert_eq!(session.borrow().app.cursor_source(), cursor);
+            assert!(session.borrow().app.visual_source().is_none());
+            assert!(session.borrow().floats.active().is_some());
+            send(Esc);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_pi_rpc_keeps_selection_and_input_live_while_the_process_runs()
+    -> Result<(), Box<dyn Error>> {
+        use KeyCode::{Char, Enter, Esc, Tab};
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::thread;
+
+        let scratch = Scratch::new()?;
+        let program = fake_pi::compile(&scratch.0)?;
+        fs::create_dir(scratch.0.join("plugins"))?;
+        fs::write(
+            scratch.0.join("plugins/pi.lua"),
+            include_bytes!("../plugins/pi.lua"),
+        )?;
+        let doc = scratch.0.join("選択.md");
+        fs::write(&doc, "太字x\n")?;
+        let init = scratch.init(&format!(
+            r#"
+            require("plugins.pi").setup {{
+                program = [=[{}]=],
+                cwd = [=[{}]=],
+            }}
+        "#,
+            program.display(),
+            scratch.0.display()
+        ))?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&doc)?)));
+        let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
+        let display = session.borrow_mut().display();
+        let layout = Layout::at_width(&display.document, 100);
+        let mut terminal = Terminal::new(TestBackend::new(100, 12))?;
+        terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
+        let mut keys = InputQueue::default();
+        let mut send = |key| {
+            keys.dispatch(
+                Some(KeyEvent::new(key, KeyModifiers::NONE)),
+                &session,
+                &runtime,
+                &layout,
+                display.document.search_text(),
+            );
+            runtime.poll_processes();
+        };
+
+        let select = [Char('v'), Char('g'), Char('p')];
+        for key in select.into_iter().chain([Tab, Char('　'), Enter]) {
+            send(key);
+        }
+        assert!(session.borrow().floats.active().is_some());
+        assert_eq!(session.borrow().app.mode(), Mode::Visual);
+        assert!(!scratch.0.join("rpc.ready").exists());
+        send(Esc);
+        assert!(session.borrow().floats.active().is_none());
+        assert_eq!(session.borrow().app.mode(), Mode::Visual);
+        for key in [Char('g'), Char('p'), Char('一'), Enter] {
+            send(key);
+        }
+        assert_eq!(session.borrow().app.mode(), Mode::Normal);
+        assert!(session.borrow().floats.active().is_none());
+
+        let requests = scratch.0.join("requests.jsonl");
+        let await_requests = |count| -> Result<String, Box<dyn Error>> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                runtime.poll_processes();
+                if let Ok(text) = fs::read_to_string(&requests)
+                    && text.bytes().filter(|byte| *byte == b'\n').count() == count
+                {
+                    return Ok(text);
+                }
+                if Instant::now() >= deadline {
+                    return Err("fake RPC did not receive requests by the deadline".into());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for key in [Char('/'), Char('太')] {
+            send(key);
+        }
+        let first = await_requests(1)?;
+        assert_eq!(
+            session.borrow().app.mode(),
+            Mode::Search(crate::app::Direction::Forward)
+        );
+        assert_eq!(session.borrow().app.prompt(), "太");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&first)?["message"],
+            format!("file: {}\nrange: 1:1–1:4\ndesc: 一", doc.display()),
+        );
+        send(Esc);
+        for key in select.into_iter().chain([Char('二'), Enter]) {
+            send(key);
+        }
+        assert!(runtime.overlay().is_some());
+        assert_eq!(fs::read_to_string(&requests)?.lines().count(), 1);
+        for key in select.into_iter().chain([Char('未')]) {
+            send(key);
+        }
+        let selection = session.borrow().app.visual_source();
+        assert!(selection.is_some());
+        assert!(session.borrow().floats.active().is_some());
+        fs::write(scratch.0.join("release-first"), "")?;
+        let received = await_requests(2)?;
+        let second = received.lines().nth(1).ok_or("missing second request")?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(second)?["message"],
+            format!("file: {}\nrange: 1:1–1:4\ndesc: 二", doc.display()),
+        );
+        assert!(runtime.overlay().is_none());
+        assert!(session.borrow().floats.active().is_some());
+        assert_eq!(session.borrow().app.visual_source(), selection);
+        send(Esc);
+        assert_eq!(session.borrow().app.visual_source(), selection);
+        send(Esc);
+        send(Char(':'));
+        send(Char('q'));
+        send(Enter);
+        assert!(session.borrow().app.should_quit());
+        drop(runtime);
+        // The runtime owns the child even though the last request was handled.
+        std::fs::File::open(scratch.0.join("rpc.lock"))?.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lua_init_error_stops_an_already_running_managed_tree() -> Result<(), Box<dyn Error>> {
+        use std::thread;
+
+        let scratch = Scratch::new()?;
+        let program = fake_pi::compile(&scratch.0)?;
+        let doc = scratch.0.join("init-error.md");
+        fs::write(&doc, "initial")?;
+        let ready = scratch.0.join("descendant.ready");
+        let init = scratch.init(&format!(
+            r#"
+            local child = assert(tvi.process.spawn([=[{}]=], {{
+              cwd = [=[{}]=], args = {{ "tree" }},
+            }}))
+            -- Fixture only: do not fail init until the tree has started.
+            local deadline = os.clock() + 3
+            repeat
+                local file = io.open([=[{}]=], "r")
+                if file then
+                    file:close()
+                    error("intentional init failure")
+                end
+            until os.clock() > deadline
+            error("fixture did not start")
+        "#,
+            program.display(),
+            scratch.0.display(),
+            ready.display()
+        ))?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&doc)?)));
+        let (_fallback, diagnostic) = Runtime::load_from(session, Some(init));
+        assert!(diagnostic.is_some_and(|message| message.contains("intentional init failure")));
+        assert!(ready.is_file());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for name in ["root.lock", "descendant.lock"] {
+            let file = fs::File::open(scratch.0.join(name))?;
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

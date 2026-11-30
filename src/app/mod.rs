@@ -412,7 +412,9 @@ impl App {
             {
                 self.begin_visual(rows, action == Action::StartVisualLine);
             }
-            (Mode::Visual, Action::Cancel) => self.end_visual(),
+            (Mode::Visual, Action::Cancel) => {
+                self.leave_visual();
+            }
             (
                 Mode::Normal | Mode::Visual,
                 Action::Move(

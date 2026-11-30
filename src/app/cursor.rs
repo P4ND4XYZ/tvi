@@ -201,9 +201,13 @@ impl App {
         }
     }
 
-    pub(super) fn end_visual(&mut self) {
+    pub(crate) fn leave_visual(&mut self) -> bool {
+        if self.mode != Mode::Visual {
+            return false;
+        }
         self.cursor.selection = None;
         self.mode = Mode::Normal;
+        true
     }
 
     pub(super) fn sync_cursor(&mut self, rows: &impl ViewRows) {

@@ -23,6 +23,17 @@
 ---@field current_view fun(): Tvi.View 現在の本文ビューを取得します。
 ---@field notify fun(message: string) 状態欄の通知を更新します。
 ---@field supports_pdf fun(): boolean このセッションでPDFを表示できるかを返します。
+---@field open_overlay fun(opts: Tvi.OverlayOptions): Tvi.Overlay 入力を受け取らないオーバーレイを開きます。表示中ならLuaエラーです。
+
+---@class Tvi.OverlayOptions
+---@field anchor? "top_left"|"top_right"|"bottom_left"|"bottom_right" 本文領域内の隅。既定は top_right。
+---@field border? boolean 枠を描くか。既定は true。
+---@field title? string タイトル。省略または空文字のときは非表示。
+---@field lines? string[] 本文の行。更新時に指定すると全置換します。
+
+---@class Tvi.Overlay: userdata
+---@field update fun(self: Tvi.Overlay, opts: Tvi.OverlayOptions) 指定した項目だけを更新します。閉じたハンドルではLuaエラーです。
+---@field close fun(self: Tvi.Overlay) 表示を閉じます。繰り返し呼べます。
 
 ---@class Tvi.Listener: userdata
 ---@field close fun(self: Tvi.Listener) ローカルの受信を終了します。複数回呼べます。
@@ -57,6 +68,7 @@
 
 ---@class Tvi.View: userdata
 ---@field cursor_position fun(self: Tvi.View): Tvi.CursorPosition? 本文カーソルの画面位置を返します。非表示ならnilです。
+---@field leave_visual fun(self: Tvi.View): boolean カーソルを維持して選択を解除します。解除した場合だけ true。フロートは閉じません。
 ---@field document fun(self: Tvi.View): Tvi.MarkdownDocument|Tvi.PdfDocument|nil 表示中の文書を返します。文書を開き直したり、履歴から戻ったりした場合は取り直してください。
 ---@field open_file fun(self: Tvi.View, path: string): boolean, string?, boolean? 絶対パスを開きます。PDFの読み込みを開始した場合は true, nil, true を返します.
 ---@field open_float fun(self: Tvi.View, opts: Tvi.OpenFloatOptions): Tvi.Float フロートを開きます。すでに開いている場合は Lua エラーになります。
@@ -96,8 +108,34 @@
 ---@field kind Tvi.ProcessErrorKind エラーの種類。
 ---@field message string エラーの理由。
 
+---@class Tvi.ChildError
+---@field kind "stdin"|"stdout"|"stderr"|"wait" 非同期エラーの種類。
+---@field message string エラーの理由。
+
+---@class Tvi.ChildExit
+---@field ok boolean 終了成功時だけ true。終了要求を処理した場合は false。
+---@field code? integer 取得できる場合の終了コード。
+---@field terminated boolean 管理側が終了要求を処理した場合は true。
+
+---@class Tvi.SpawnOptions: Tvi.ProcessOptions
+---@field on_stdout? fun(bytes: string) 標準出力のバイト列断片。
+---@field on_stderr? fun(bytes: string) 標準エラーのバイト列断片。
+---@field on_error? fun(err: Tvi.ChildError) 非同期エラー。
+---@field on_exit? fun(result: Tvi.ChildExit) 出力後に1回だけ呼ぶ終了通知。
+
+---@class Tvi.Child: userdata
+---@field write fun(self: Tvi.Child, data: string): boolean, string? バイト列全体をキューに受け付けるか、何も受け付けず拒否します。
+---@field close_stdin fun(self: Tvi.Child) 未完了の書き込み後にEOFを渡します。
+---@field terminate fun(self: Tvi.Child) 終了を要求します。繰り返し呼べます。
+
 ---@class Tvi.ProcessApi
 ---@field run fun(program: string, opts: Tvi.ProcessOptions): Tvi.ProcessResult?, Tvi.ProcessError? シェルを介さず同期実行します。実行できない場合は nil, err を返します。
+---@field spawn fun(program: string, opts?: Tvi.SpawnOptions): Tvi.Child?, Tvi.ProcessError? シェルを介さず管理子を起動します。起動できない場合は nil, err を返します。
+
+---@class Tvi.JsonApi
+---@field null lightuserdata JSONのnullを表す値。
+---@field encode fun(value: any): string 1個のJSON値を返します。末尾の改行はありません。
+---@field decode fun(text: string): any 1個のJSON値をLua値にします。不正な入力はLuaエラーです。
 
 ---@alias Tvi.StyleGroup
 ---| "document.normal"
@@ -153,6 +191,7 @@
 ---@field ui Tvi.UiApi
 ---@field net Tvi.NetApi
 ---@field process Tvi.ProcessApi
+---@field json Tvi.JsonApi
 ---@field colorscheme Tvi.ColorschemeApi
 
 -- 実際のグローバルは tvi 本体が作成します。
