@@ -12,10 +12,11 @@ use crate::{
 };
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_DIMENSION: u32 = 4096;
-const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_DIMENSION: u32 = 4096;
+pub(crate) const MAX_PIXELS: u64 = 4 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Budget(u64);
 
 impl Default for Budget {
@@ -26,23 +27,24 @@ impl Default for Budget {
 
 impl Budget {
     pub(crate) fn png(&self, bytes: &[u8]) -> Option<DynamicImage> {
-        self.cached_png(bytes).ok().flatten()
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return None;
+        }
+        decode_bytes(bytes, ImageFormat::Png, self.0).ok()
     }
 
-    // A valid image that exceeds the remaining document budget is not corrupt.
-    pub(crate) fn cached_png(&self, bytes: &[u8]) -> Result<Option<DynamicImage>, ()> {
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(());
-        }
-        match decode_bytes(bytes, ImageFormat::Png, self.0) {
-            Ok(image) => Ok(Some(image)),
-            Err(("limits", "document_budget")) => Ok(None),
-            Err(_) => Err(()),
-        }
+    pub(crate) fn remaining_rgba_bytes(&self) -> usize {
+        // The document limit is small, but keep the conversion itself overflow-safe.
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn charge(&mut self, image: &DynamicImage) {
         self.0 -= image.as_bytes().len() as u64;
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        self.0 += bytes as u64;
+        debug_assert!(self.0 <= MAX_DOCUMENT_BYTES);
     }
 }
 

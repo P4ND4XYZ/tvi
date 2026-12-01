@@ -37,6 +37,15 @@ const KITTY_COLUMNS: [char; PDF_TILE_COLUMNS as usize] = [
 ];
 const PLACEHOLDER: char = '\u{10eeee}';
 
+pub(crate) fn kitty_image_bounds(columns: u16, cw: u16, ch: u16) -> Option<(u32, u32)> {
+    let (cw, ch) = (u32::from(cw), u32::from(ch));
+    if cw == 0 || ch == 0 || columns == 0 {
+        return None;
+    }
+    // ダイアクリティカルマークで参照するセル数と、画像の高さを制限する。
+    Some((u32::from(columns.min(160)) * cw, (160 * ch).min(3200)))
+}
+
 pub struct PlacedImage {
     pub rows: Range<usize>,
     column: u16,
@@ -91,13 +100,8 @@ impl PlacedImage {
         ch: u16,
         id: u32,
     ) -> Option<SlicedProtocol> {
+        let (max_width, max_height) = kitty_image_bounds(columns, cw, ch)?;
         let (cw, ch) = (u32::from(cw), u32::from(ch));
-        if cw == 0 || ch == 0 || columns == 0 {
-            return None;
-        }
-        // ダイアクリティカルマークで参照するセル数と、画像の高さを制限する。
-        let max_width = u32::from(columns.min(160)) * cw;
-        let max_height = (160 * ch).min(3200);
         let resized;
         let image = if image.width() > max_width || image.height() > max_height {
             resized = image.resize(max_width, max_height, image::imageops::FilterType::Triangle);

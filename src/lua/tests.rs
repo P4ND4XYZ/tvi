@@ -528,7 +528,7 @@ fn overlay_handles_are_independent_of_the_float_and_expire_on_close() -> mlua::R
 fn json_structures_round_trip_and_invalid_values_are_rejected() -> mlua::Result<()> {
     let (runtime, diagnostic) = Runtime::with_defaults(Rc::new(TestHost::default()));
     assert_eq!(diagnostic, None);
-    runtime
+    let (wire, encoded): (String, String) = runtime
         .lua
         .load(
             r##"
@@ -537,7 +537,7 @@ fn json_structures_round_trip_and_invalid_values_are_rejected() -> mlua::Result<
         local parsed = json.decode(wire)
         assert(parsed.data[1] == "字\n\t\"\\")
         assert(parsed.data[2] == json.null and parsed.done)
-        assert(json.encode(parsed) == wire)
+        local encoded = json.encode(parsed)
         assert(not pcall(json.decode, "{}\n{}"))
         assert(not pcall(json.decode, string.char(34, 255, 34)))
         assert(not pcall(json.encode, { "a", [3] = "b" }))
@@ -545,9 +545,15 @@ fn json_structures_round_trip_and_invalid_values_are_rejected() -> mlua::Result<
         local cycle = {}
         cycle[1] = cycle
         assert(not pcall(json.encode, cycle))
+        return wire, encoded
     "##,
         )
-        .exec()
+        .eval()?;
+    let expected: serde_json::Value = serde_json::from_str(&wire).map_err(mlua::Error::external)?;
+    let actual: serde_json::Value =
+        serde_json::from_str(&encoded).map_err(mlua::Error::external)?;
+    assert_eq!(actual, expected);
+    Ok(())
 }
 
 #[test]

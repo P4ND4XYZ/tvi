@@ -294,10 +294,10 @@ impl Input {
     }
 
     /// Unlike `image_mode()`, this cannot treat a cached size as confirmed after a resize.
-    pub(crate) fn pdf_restore_cell_size(&mut self) -> CellSizeStatus {
+    pub(crate) fn confirmed_cell_size(&mut self) -> CellSizeStatus {
         #[cfg(windows)]
         if let Some(console) = &mut self.console {
-            return console.pdf_restore_cell_size();
+            return console.confirmed_cell_size();
         }
         CellSizeStatus::Ready // The geometry check reports unsupported Kitty/platform.
     }
@@ -519,7 +519,7 @@ mod windows {
             }
         }
 
-        pub(super) fn pdf_restore_cell_size(&mut self) -> CellSizeStatus {
+        pub(super) fn confirmed_cell_size(&mut self) -> CellSizeStatus {
             let now = Instant::now();
             // A replayed key bypasses the console pump. Do not postpone a due
             // query (and therefore its deadline) while processing replayed input.

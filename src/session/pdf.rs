@@ -995,7 +995,7 @@ pub(super) fn startup(
             size = latest_size;
             input.refresh_cell_size();
         }
-        if input.pdf_restore_cell_size() != CellSizeStatus::Pending
+        if input.confirmed_cell_size() != CellSizeStatus::Pending
             && let Some(result) = try_result(&receiver)
         {
             let (page, rendered) = result.inspect_err(report)?;

@@ -1,12 +1,14 @@
 # tvi 仕様書
 
+tviは端末でMarkdownやPDFを閲覧するビューアです。文書を開き、本文を移動・検索する操作と、設定に使う公開Lua APIを扱います。個別のLuaプラグインや配色プリセットの使い方は対象外です。
+
 ## 目次
 
 ### 機能仕様
 
 | 文書 | 説明 |
 |---|---|
-| [Markdown表示](features/markdown.md) | UTF-8ファイルの読み込み・自動再読み込み、折り返し、ローカル画像の表示・Mermaidのバックグラウンド変換、起動時のエラー |
+| [Markdown表示](features/markdown.md) | UTF-8ファイルの読み込み・自動再読み込み、折り返し、ローカル画像とMermaidの図、起動時のエラー |
 | [PDF表示](features/pdf.md) | 対応端末、開き方と初回表示、ページ送り、テキスト検索、Luaからの倍率変更と横移動 |
 | [文書内の移動](features/navigation.md) | Markdownの本文カーソルと行頭・行末への移動、スクロール、リサイズ時の閲覧位置の保持 |
 | [動作モードと入力](features/modes.md) | NORMAL、VISUAL、COMMAND、SEARCHの役割と切り替え、Markdownの文字選択・行選択 |
@@ -22,4 +24,4 @@
 
 - [モジュール構成と依存関係](design/architecture.md): `session`を中心としたモジュール間の依存と責務、Markdown adapterの境界、[PDFワーカーの処理の流れ](design/architecture.md#pdfワーカーの処理の流れ)と文書の保持期間
 - [Lua連携の設計](design/lua-integration.md): Rust・Lua・`session` の役割、ハンドルの有効範囲、非同期通知とコールバック
-- [Mermaid表示の設計](design/mermaid.md): 非同期変換と既存の画像表示の境界、PNGキャッシュ
+- [Mermaid表示の設計](design/mermaid.md): 非同期変換とKitty描画の境界、期限と履歴、永続SVGキャッシュ
