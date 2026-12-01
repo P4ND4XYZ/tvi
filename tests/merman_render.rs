@@ -48,8 +48,8 @@ fn renders_four_diagram_families_with_japanese_labels() -> Result<(), Box<dyn Er
             .rasterize_svg(&svg, LIMITS, &control)
             .map_err(|error| format!("{family} rasterization: {error}"))?;
         assert!(
-            image.to_rgba8().pixels().any(|pixel| pixel[3] > 0),
-            "{family} rendered no visible pixels"
+            image.to_rgba8().pixels().any(|pixel| pixel.0 != [255; 4]),
+            "{family} rendered a blank white image"
         );
     }
     Ok(())
@@ -84,8 +84,8 @@ fn renders_pie_state_and_gantt_diagrams() -> Result<(), Box<dyn Error>> {
             .rasterize_svg(&svg, LIMITS, &control)
             .map_err(|error| format!("{family} rasterization: {error}"))?;
         assert!(
-            image.into_rgba8().pixels().any(|pixel| pixel[3] > 0),
-            "{family} rendered no visible pixels"
+            image.into_rgba8().pixels().any(|pixel| pixel.0 != [255; 4]),
+            "{family} rendered a blank white image"
         );
     }
     Ok(())
@@ -123,7 +123,7 @@ fn uses_the_fixed_theme_despite_source_theme_overrides() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn returns_straight_rgba_including_transparent_pixels() -> Result<(), Box<dyn Error>> {
+fn rasterizes_svg_on_an_opaque_white_background() -> Result<(), Box<dyn Error>> {
     let control = OperationControl::new();
     let renderer = MermanRenderer::new(&control)?;
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2">
@@ -131,8 +131,8 @@ fn returns_straight_rgba_including_transparent_pixels() -> Result<(), Box<dyn Er
     </svg>"##;
     let image = renderer.rasterize_svg(svg, LIMITS, &control)?.into_rgba8();
     assert_eq!(image.dimensions(), (4, 2));
-    assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 128]);
-    assert_eq!(image.get_pixel(3, 0).0, [0, 0, 0, 0]);
+    assert_eq!(image.get_pixel(3, 0).0, [255, 255, 255, 255]);
+    assert_eq!(image.get_pixel(0, 0).0, [255, 127, 127, 255]);
     Ok(())
 }
 

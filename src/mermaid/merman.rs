@@ -155,7 +155,8 @@ impl MermanRenderer {
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)
             .map_err(|_| ErrorKind::RasterAllocation)?;
-        data.resize(bytes, 0);
+        // Start with opaque white RGBA so the fixed-theme diagram is readable on dark terminals.
+        data.resize(bytes, u8::MAX);
         let mut pixmap =
             tiny_skia::Pixmap::from_vec(data, size).ok_or(ErrorKind::RasterAllocation)?;
         control.checkpoint_at(OperationPhase::Export)?;
