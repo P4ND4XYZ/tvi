@@ -24,4 +24,4 @@ tviは端末でMarkdownやPDFを閲覧するビューアです。文書を開き
 
 - [モジュール構成と依存関係](design/architecture.md): `session`を中心としたモジュール間の依存と責務、Markdown adapterの境界、[PDFワーカーの処理の流れ](design/architecture.md#pdfワーカーの処理の流れ)と文書の保持期間
 - [Lua連携の設計](design/lua-integration.md): Rust・Lua・`session` の役割、ハンドルの有効範囲、非同期通知とコールバック
-- [Mermaid表示の設計](design/mermaid.md): Unicodeテキスト図の非同期変換、本文幅での表示判断、期限と履歴
+- [Mermaid表示の設計](design/mermaid.md): 非同期変換とKitty描画の境界、期限と履歴、永続SVGキャッシュ

@@ -1,11 +1,10 @@
 use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
-use super::{SourceSpan, tui_markdown::parser};
+use super::tui_markdown::parser;
 
 pub(crate) struct Diagram {
     pub ordinal: usize,
     pub line: usize,
-    pub span: SourceSpan,
     pub source: String,
 }
 
@@ -30,10 +29,6 @@ pub(crate) fn extract(markdown: &str) -> Vec<Diagram> {
                     active = Some(Diagram {
                         ordinal,
                         line,
-                        span: SourceSpan {
-                            start: range.start,
-                            end: range.end,
-                        },
                         source: String::new(),
                     });
                 }

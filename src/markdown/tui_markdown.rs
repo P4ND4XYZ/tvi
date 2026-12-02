@@ -1,7 +1,5 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
-    ops::RangeInclusive,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -16,7 +14,6 @@ use crate::colorscheme::{Colorscheme, Group};
 
 use super::{
     ImageLine, ImageReference, MarkdownLink, MarkdownRenderer, MarkdownResources, RenderedMarkdown,
-    TextDiagramLine, mermaid,
     table::{BORDER_MARKER, take_tables},
 };
 
@@ -34,41 +31,18 @@ impl MarkdownRenderer for TuiMarkdown {
         width: u16,
         resources: &MarkdownResources,
     ) -> RenderedMarkdown {
-        self.render_with_placements(markdown, width, resources, &[])
+        self.render_with_diagrams(markdown, width, resources, &[])
     }
 }
 
 impl TuiMarkdown {
-    /// The caller supplies already admitted, unwrapped rows keyed by fence ordinal.
-    /// Missing or invalid entries remain ordinary code; ineligible ordinals are ignored.
-    pub(crate) fn render_with_text_diagrams(
+    // Diagram entries identify a block and either its image slot or a restored code block.
+    pub(crate) fn render_with_diagrams(
         &self,
         markdown: &str,
         width: u16,
         resources: &MarkdownResources,
-        ready: &BTreeMap<usize, &[String]>,
-    ) -> RenderedMarkdown {
-        let placements: Vec<_> = mermaid::extract(markdown)
-            .into_iter()
-            .map(|diagram| {
-                let placement = ready.get(&diagram.ordinal).copied().filter(|rows| {
-                    !rows.is_empty()
-                            // The existing viewport anchor stores the row index in a u16.
-                            && u16::try_from(rows.len()).is_ok()
-                            && rows.iter().all(|row| !row.chars().any(char::is_control))
-                });
-                (diagram.ordinal, placement)
-            })
-            .collect();
-        self.render_with_placements(markdown, width, resources, &placements)
-    }
-
-    fn render_with_placements(
-        &self,
-        markdown: &str,
-        width: u16,
-        resources: &MarkdownResources,
-        diagrams: &[(usize, Option<&[String]>)],
+        diagrams: &[(usize, Option<usize>)],
     ) -> RenderedMarkdown {
         // ANSIを経由するコードハイライトに、入力のESC等を渡さない。
         let source = if markdown.chars().any(is_unsafe_control) {
@@ -82,18 +56,18 @@ impl TuiMarkdown {
             next: std::sync::Arc::new(AtomicUsize::new(0)),
             ordinals: resources.images.iter().map(|image| image.ordinal).collect(),
             fences: std::sync::Arc::new(AtomicUsize::new(0)),
-            diagrams: diagrams.iter().map(|(ordinal, _)| *ordinal).collect(),
+            diagrams: diagrams.into(),
         };
         let options = ::tui_markdown::Options::new(sheet.clone());
         let mut text = ::tui_markdown::from_str_with_options(&source, &options);
-        let Some(placed) = place_diagrams(&mut text, diagrams) else {
+        let Some((diagram_lines, expanded_lines)) = place_diagrams(&mut text, diagrams) else {
             // ライブラリ側のフェンス位置を確認できなければ、元のコードを描画する。
             return self.render_document(markdown, width, resources);
         };
         let (source_positions, diagram_sources, mut source_map) =
             super::source_lines::collect(&source, &text);
         source_map.set_source(markdown, is_unsafe_control);
-        for diagram in &placed.text {
+        for diagram in &diagram_lines {
             text.lines[diagram.line] = Line::default();
         }
         if !resources.images.is_empty() {
@@ -155,7 +129,6 @@ impl TuiMarkdown {
         owned.alignment = text.alignment;
         let mut document = RenderedMarkdown::new(owned, width);
         document.tables = tables;
-        document.text_diagrams = placed.text;
         document.diagram_sources = diagram_sources;
         document.source_map = source_map;
         let mut seen = vec![false; document.line_ranges().len()];
@@ -173,15 +146,11 @@ impl TuiMarkdown {
                 })
             })
             .collect();
-        document.diagram_ranges = placed
-            .lines
+        document.expanded_diagrams = expanded_lines
             .into_iter()
-            .map(|(ordinal, lines)| {
-                (
-                    ordinal,
-                    document.line_ranges()[*lines.start()].start
-                        ..document.line_ranges()[*lines.end()].end,
-                )
+            .map(|lines| {
+                document.line_ranges()[*lines.start()].start
+                    ..document.line_ranges()[*lines.end()].end
             })
             .collect();
         document.images = image_lines
@@ -195,23 +164,19 @@ impl TuiMarkdown {
                 has_alt: reference.has_alt,
             })
             .collect();
+        document.images.extend(diagram_lines);
+        document.images.sort_unstable_by_key(|image| image.line);
         document
     }
-}
-
-#[derive(Default)]
-struct PlacedDiagrams {
-    text: Vec<TextDiagramLine>,
-    lines: Vec<(usize, RangeInclusive<usize>)>,
 }
 
 // Replace only complete, marked logical blocks before calculating search offsets.
 fn place_diagrams(
     text: &mut Text<'_>,
-    diagrams: &[(usize, Option<&[String]>)],
-) -> Option<PlacedDiagrams> {
+    diagrams: &[(usize, Option<usize>)],
+) -> Option<(Vec<ImageLine>, Vec<std::ops::RangeInclusive<usize>>)> {
     if diagrams.is_empty() {
-        return Some(PlacedDiagrams::default());
+        return Some((Vec::new(), Vec::new()));
     }
     let mut start = None;
     let mut blocks = Vec::new();
@@ -231,30 +196,32 @@ fn place_diagrams(
     }
     let mut source = std::mem::take(&mut text.lines).into_iter();
     let mut consumed = 0;
-    let mut placed = PlacedDiagrams::default();
-    for (block, &(ordinal, placement)) in blocks.into_iter().zip(diagrams) {
+    let mut placements = Vec::new();
+    let mut expansions = Vec::new();
+    for (block, &(_, image)) in blocks.into_iter().zip(diagrams) {
         text.lines
             .extend(source.by_ref().take(block.start() - consumed));
         let start = text.lines.len();
         let count = block.end() - block.start() + 1;
-        if let Some(rows) = placement {
+        if let Some(image) = image {
             source.by_ref().take(count).for_each(drop);
             text.lines.push(Line::from(DIAGRAM_FENCE));
-            placed.text.push(TextDiagramLine {
+            placements.push(ImageLine {
                 line: start,
-                rows: rows.to_vec(),
+                image,
+                prefix_bytes: 0,
+                has_alt: false,
             });
-            placed.lines.push((ordinal, start..=start));
         } else {
             text.lines.extend(source.by_ref().take(count));
             text.lines[start].spans[0].content = Cow::Owned(format!("{CODE_OPEN}mermaid"));
             text.lines[start + count - 1].spans[0].content = Cow::Borrowed(CODE_CLOSE);
-            placed.lines.push((ordinal, start..=start + count - 1));
+            expansions.push(start..=start + count - 1);
         }
         consumed = block.end() + 1;
     }
     text.lines.extend(source);
-    Some(placed)
+    Some((placements, expansions))
 }
 
 // image_alt は各画像開始時に呼ばれる。本文や代替文字列を照合せず、
@@ -345,7 +312,7 @@ struct PositionMarkers {
     next: std::sync::Arc<AtomicUsize>,
     ordinals: std::sync::Arc<[usize]>,
     fences: std::sync::Arc<AtomicUsize>,
-    diagrams: std::sync::Arc<[usize]>,
+    diagrams: std::sync::Arc<[(usize, Option<usize>)]>,
 }
 
 impl ::tui_markdown::StyleSheet for PositionMarkers {
@@ -387,7 +354,11 @@ impl ::tui_markdown::StyleSheet for PositionMarkers {
         // tui-markdown calls this for the opening and closing line of each block.
         let fence = self.fences.fetch_add(1, Ordering::Relaxed);
         let ordinal = fence / 2;
-        if self.diagrams.binary_search(&ordinal).is_ok() {
+        if self
+            .diagrams
+            .binary_search_by_key(&ordinal, |&(block, _)| block)
+            .is_ok()
+        {
             DIAGRAM_FENCE
         } else if fence.is_multiple_of(2) {
             CODE_OPEN
@@ -605,69 +576,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ready_text_replaces_only_eligible_top_level_fences() {
-        let source = concat!(
-            "Intro\n\n",
-            "```mermaid\nready_source\n```\n\n",
-            "> ```mermaid\n> quoted_source\n> ```\n\n",
-            "- ```mermaid\n  listed_source\n  ```\n\n",
-            "````text\n```mermaid\nliteral_source\n```\n````\n\n",
-            "```mermaid extra\ntagged_source\n```\n\n",
-            "~~~mermaid\npending_source\n~~~\n\n",
-            "```mermaid\nrejected_source\n```\n",
-        );
-        let extracted: Vec<_> = mermaid::extract(source)
-            .into_iter()
-            .map(|diagram| (diagram.ordinal, diagram.line, diagram.source))
-            .collect();
-        assert_eq!(
-            extracted,
-            vec![
-                (0, 3, "ready_source\n".to_owned()),
-                (5, 25, "pending_source\n".to_owned()),
-                (6, 29, "rejected_source\n".to_owned()),
-            ]
-        );
-
-        let rows = ["└─図─┘".to_owned()];
-        let invalid = ["not a single\nrow".to_owned()];
-        let mut ready = BTreeMap::from_iter((0..5).map(|ordinal| (ordinal, rows.as_slice())));
-        ready.insert(6, &invalid);
-        let resources = TuiMarkdown.resources(source);
-        let document = TuiMarkdown.render_with_text_diagrams(source, 20, &resources, &ready);
-        assert_eq!(document.text_diagrams.len(), 1);
-        assert_eq!(document.text_diagrams[0].rows, rows);
-        let search = document.search_text();
-        assert!(!search.contains("ready_source"));
-        assert!(!search.contains("└─図─┘"));
-        for code in [
-            "quoted_source",
-            "listed_source",
-            "literal_source",
-            "tagged_source",
-            "pending_source",
-            "rejected_source",
-        ] {
-            assert!(
-                search.contains(code),
-                "{code} should still be ordinary code"
-            );
-        }
-        assert_eq!(
-            document
-                .diagram_ranges
-                .values()
-                .filter(|range| !range.is_empty())
-                .map(|range| &search[range.clone()])
-                .collect::<Vec<_>>(),
-            [
-                "```mermaid\npending_source\n```",
-                "```mermaid\nrejected_source\n```"
-            ]
-        );
-    }
 
     #[test]
     fn links_follow_their_appearance_and_include_resolved_references() {

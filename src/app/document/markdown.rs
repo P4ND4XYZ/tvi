@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use crate::markdown::{MarkdownResources, SourceSpan};
 
-use super::super::{Direction, ViewAnchor, ViewRows, Viewport, search::Search};
+use super::super::{Direction, ViewRows, Viewport, search::Search};
 use super::DocumentLink;
 
 pub(crate) struct Markdown {
@@ -74,7 +74,7 @@ impl Markdown {
 
     pub(super) fn freeze_for_history(&mut self) {
         // A page left before its first draw (e.g. by Lua) must not convert on return.
-        self.resources.pending_diagrams.get_or_insert_default();
+        self.resources.successful_diagrams.get_or_insert_default();
     }
 
     pub(super) fn inherit_search(&mut self, old: &mut Self) {
@@ -135,38 +135,48 @@ impl Markdown {
         }
     }
 
-    pub(super) fn remap_diagram_positions(
+    pub(super) fn restore_display_positions(
         &mut self,
-        anchor: &mut ViewAnchor,
+        anchor: &mut usize,
         text: &str,
-        edits: &[(Range<usize>, Range<usize>)],
+        expansions: &[Range<usize>],
+        uncertain: bool,
     ) {
-        if edits.is_empty() {
+        if expansions.is_empty() && !uncertain {
             return;
         }
-        // Only the contents change: an empty marker and its code block each
-        // retain the logical newline separating them from the next block.
+        // Each restored block replaces one empty line. Its new byte range is the
+        // number of bytes added, excluding the newline that already followed it.
         let remap = |offset: usize| {
-            let mut ends = (0, 0);
-            for (old, new) in edits {
-                if offset < old.start {
+            let mut added = 0;
+            for range in expansions {
+                if offset <= range.start - added {
                     break;
                 }
-                if offset <= old.end {
-                    return new.start;
-                }
-                ends = (old.end, new.end);
+                added += range.len();
             }
-            ends.1 + (offset - ends.0)
+            offset + added
         };
-        if let Some((_, new)) = edits
-            .iter()
-            .find(|(old, _)| old.start <= anchor.byte && anchor.byte <= old.end)
-        {
-            anchor.image_row = if new.is_empty() { 0 } else { u16::MAX };
-        }
-        anchor.byte = remap(anchor.byte);
-        self.search.refresh(text, remap, anchor.byte);
+        *anchor = remap(*anchor);
+        self.search.refresh(text, remap, *anchor);
+    }
+
+    pub(super) fn collapse_diagram_positions(
+        &mut self,
+        anchor: &mut usize,
+        text: &str,
+        ranges: &[Range<usize>],
+    ) {
+        let remap = |offset: usize| {
+            let removed = ranges
+                .iter()
+                .take_while(|range| range.start < offset)
+                .map(|range| offset.min(range.end) - range.start)
+                .sum::<usize>();
+            offset - removed
+        };
+        *anchor = remap(*anchor);
+        self.search.refresh(text, remap, *anchor);
     }
 
     pub(super) fn refresh_reloaded_positions(&mut self, anchor: &mut usize, text: &str) {
