@@ -4,8 +4,6 @@ pub mod input;
 pub mod layout;
 pub mod overlay;
 
-pub(crate) use images::kitty_image_bounds;
-
 use ratatui::{
     Frame,
     buffer::CellWidth,

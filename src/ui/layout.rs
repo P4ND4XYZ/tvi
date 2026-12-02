@@ -21,6 +21,29 @@ use crate::{
     terminal::ImageMode,
 };
 
+/// Match the cell widths used by the final Paragraph, without altering diagram labels.
+pub(crate) fn diagram_width_matches(rows: &[String], natural_width: usize) -> bool {
+    if rows.is_empty() || u16::try_from(rows.len()).is_err() || natural_width == 0 {
+        return false;
+    }
+    let mut widest = 0;
+    for row in rows {
+        if row.chars().any(char::is_control) {
+            return false;
+        }
+        let mut width = 0;
+        for glyph in row.graphemes(true) {
+            let cells = usize::from(glyph.cell_width());
+            if cells == 0 || Span::raw(glyph).width() != cells {
+                return false;
+            }
+            width += cells;
+        }
+        widest = widest.max(width);
+    }
+    widest == natural_width
+}
+
 /// ひとつの書記素が占めるセルと、対応する検索用UTF-8バイト範囲。
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cell {
@@ -191,6 +214,7 @@ impl<'a> Layout<'a> {
         };
         if width != 0 {
             let mut placements = document.images.iter().peekable();
+            let mut text_diagrams = document.text_diagrams.iter().peekable();
             let mut tables = document.tables.iter().peekable();
             let mut table_end = 0;
             for (index, (line, bytes)) in original
@@ -225,6 +249,20 @@ impl<'a> Layout<'a> {
                     }
                 }
                 layout.logical_rows.push(layout.rows.len());
+                if let Some(diagram) = text_diagrams.next_if(|diagram| diagram.line == index) {
+                    for (row, text) in (0..u16::MAX).zip(&diagram.rows) {
+                        layout.text.lines.push(Line::raw(text.as_str()));
+                        layout.rows.push(Row {
+                            // Like an image, all display rows share one logical position.
+                            anchor: ViewAnchor {
+                                byte: bytes.start,
+                                image_row: row,
+                            },
+                            cells: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
                 let placement = placements.next_if(|placement| placement.line == index);
                 let mut skip = 0;
                 if let Some(placement) = placement
@@ -309,16 +347,11 @@ impl<'a> Layout<'a> {
             return None;
         }
         let first_row = self.logical_rows[diagram.logical_line];
-        // A logical marker may still exist when image placement is unavailable.
-        let image = self
-            .images
-            .binary_search_by_key(&first_row, |image| image.rows.start)
-            .ok()?;
-        let rows = &self.images[image].rows;
+        let last_row = self.logical_rows[diagram.logical_line + 1] - 1;
         let first_line = *diagram.source_lines.start();
         let source_span = (*diagram.source_lines.end() - first_line).max(1);
-        let image_span = rows.len() - 1;
-        let offset = (line - first_line) as u128 * image_span as u128 / source_span as u128;
+        let display_span = last_row - first_row;
+        let offset = (line - first_line) as u128 * display_span as u128 / source_span as u128;
         Some(first_row + offset as usize)
     }
 
@@ -616,6 +649,151 @@ mod tests {
     };
 
     const EXAMPLE: &str = include_str!("../../tests/fixtures/rendering.md");
+
+    #[test]
+    fn text_diagram_rows_keep_viewport_and_source_anchors_without_cursor_cells() {
+        use std::collections::BTreeMap;
+
+        let source = "前日本\n\n```mermaid\ncode_source\n```\n\n後日本\n";
+        let diagram = ["┌────┐", "│日本│", "└────┘"].map(str::to_owned);
+        let resources = TuiMarkdown.resources(source);
+        let ready = BTreeMap::from([(0, diagram.as_slice())]);
+        let document = TuiMarkdown.render_with_text_diagrams(source, 6, &resources, &ready);
+        let layout = Layout::new(&document);
+        let wider = Layout::at_width(&document, 12);
+        let narrow = Layout::at_width(&document, 5);
+        assert_eq!(document.search_text(), "前日本\n\n\n\n後日本");
+        let [before, opening, inside, closing, after] =
+            [0, 2, 3, 4, 6].map(|line| layout.row_for_source_line(line).unwrap());
+        assert_eq!([before, opening, inside, closing, after], [0, 2, 3, 4, 6]);
+        for row in opening..=closing {
+            assert!(layout.rows()[row].cells.is_empty());
+            assert_eq!(layout.text().lines[row].width(), 6);
+            let anchor = layout.anchor_at(row).unwrap();
+            assert_eq!(layout.row_at(anchor), row);
+            assert_eq!(wider.row_at(anchor), row);
+            assert_eq!(narrow.anchor_at(narrow.row_at(anchor)), Some(anchor));
+        }
+        for line in 2..=4 {
+            assert!(layout.cursor_for_source_line(line).is_none());
+        }
+        let suffix = document.search_text().find('後').unwrap();
+        assert_eq!(layout.row_for_offset(suffix), Some(after));
+        assert_eq!(
+            layout.cursor_for_source_line(6).unwrap().source.start,
+            source.find('後').unwrap()
+        );
+        assert_eq!(layout.cursor_for_source_line(0).unwrap().source.start, 0);
+        let fallback =
+            TuiMarkdown.render_with_text_diagrams(source, 6, &resources, &BTreeMap::new());
+        assert!(fallback.search_text().contains("code_source"));
+        assert_eq!(
+            Layout::new(&fallback)
+                .cursor_for_source_line(3)
+                .unwrap()
+                .source
+                .start,
+            source.find("code_source").unwrap()
+        );
+    }
+
+    #[test]
+    fn tall_text_diagram_scrolls_in_the_body_without_visual_or_search_highlights()
+    -> Result<(), std::convert::Infallible> {
+        use std::collections::BTreeMap;
+
+        use crate::{
+            app::{Action, App, Direction, Motion},
+            colorscheme::Colorscheme,
+        };
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let source = "前日本\n\n```mermaid\ncode_source\n```\n\n後日本\n";
+        let diagram = ["┌────┐", "│日本│", "│語文│", "│文字│", "└────┘"].map(str::to_owned);
+        let ready = BTreeMap::from([(0, diagram.as_slice())]);
+        let document = TuiMarkdown.render_with_text_diagrams(
+            source,
+            6,
+            &TuiMarkdown.resources(source),
+            &ready,
+        );
+        let layout = Layout::new(&document);
+        let search = document.search_text();
+        let mut app = App::from_test_markdown("test.md".into(), source.into());
+        let mut terminal = Terminal::new(TestBackend::new(6, 3))?;
+        let paint = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            app.reflow(&layout, 2);
+            terminal
+                .draw(|frame| {
+                    crate::ui::draw(frame, app, &layout, false, None, &Colorscheme::default())
+                })
+                .map(|_| ())
+        };
+        paint(&mut terminal, &mut app)?;
+        assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "日");
+        app.apply(Action::Move(Motion::PageDown), &layout, search);
+        paint(&mut terminal, &mut app)?;
+        assert_eq!(app.top_row(), 2);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].symbol(), "┌");
+        assert_eq!(buffer[(5, 0)].symbol(), "┐");
+        assert_eq!(buffer[(1, 1)].symbol(), "日");
+        assert_eq!(buffer[(3, 1)].symbol(), "本");
+        assert_eq!(buffer[(5, 1)].symbol(), "│");
+        app.apply(Action::Move(Motion::PageDown), &layout, search);
+        paint(&mut terminal, &mut app)?;
+        assert_eq!(app.top_row(), 4);
+        assert_eq!(terminal.backend().buffer()[(1, 0)].symbol(), "語");
+        assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "文");
+        app.apply(Action::Move(Motion::PageDown), &layout, search);
+        paint(&mut terminal, &mut app)?;
+        assert_eq!(terminal.backend().buffer()[(5, 0)].symbol(), "┘");
+
+        app.apply(Action::StartSearch(Direction::Forward), &layout, search);
+        for ch in "日本".chars() {
+            app.apply(Action::Insert(ch), &layout, search);
+        }
+        app.apply(Action::Submit, &layout, search);
+        assert_eq!(app.highlights().0.len(), 2);
+        app.apply(Action::Move(Motion::Start), &layout, search);
+        app.apply(Action::StartVisualLine, &layout, search);
+        app.apply(Action::Move(Motion::LineDown), &layout, search);
+        assert_eq!(
+            app.cursor_source().unwrap().start,
+            source.find('後').unwrap()
+        );
+        assert_eq!(app.visual_source().unwrap().start, 0);
+        app.place_line_cursor(None);
+        let label_row = layout.row_for_source_line(2).unwrap() + 1;
+        app.show_top_row(&layout, label_row);
+        paint(&mut terminal, &mut app)?;
+        let label = &terminal.backend().buffer()[(1, 0)];
+        assert_eq!(label.symbol(), "日");
+        assert!(!label.modifier.contains(Modifier::REVERSED));
+        assert_eq!(label.bg, Color::Reset);
+        Ok(())
+    }
+
+    #[test]
+    fn text_diagram_preserves_halfwidth_kana_even_when_buffer_measures_extra_cells() {
+        let source = "```mermaid\ncode\n```";
+        let diagram = ["│ｶﾞA│".to_owned()];
+        let ready = std::collections::BTreeMap::from([(0, diagram.as_slice())]);
+        let document = TuiMarkdown.render_with_text_diagrams(
+            source,
+            6,
+            &TuiMarkdown.resources(source),
+            &ready,
+        );
+        let layout = Layout::new(&document);
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(layout.text().clone()).render(area, &mut buffer);
+        assert_eq!(layout.text().lines[0].width(), 5);
+        assert_eq!(buffer[(1, 0)].symbol(), "ｶﾞ");
+        assert_eq!(buffer[(4, 0)].symbol(), "A");
+        assert_eq!(buffer[(5, 0)].symbol(), "│");
+    }
 
     #[test]
     fn pdf_kitty_placement_spans_body_width_and_keeps_the_last_tile_rows()
@@ -940,35 +1118,33 @@ mod tests {
     }
 
     #[test]
-    fn source_lines_distinguish_mermaid_image_from_code() {
+    fn source_lines_distinguish_mermaid_text_from_code_with_crlf_fences() {
+        use std::collections::BTreeMap;
+
         let source = "Before\n\n```mermaid\r\nflowchart TD\r\n A --> B\r\n```\n\nAfter\n";
         let resources = TuiMarkdown.resources(source);
-        let diagram = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, Some(0))]);
-        let kitty = ImageMode::Kitty {
-            cell_width: 10,
-            cell_height: 20,
-        };
         for (height, rows, expected) in [
-            (140, 2..9, [2, 4, 6, 8]),
-            (100, 2..7, [2, 3, 4, 6]),
-            (20, 2..3, [2, 2, 2, 2]),
+            (7, 2..9, [2, 4, 6, 8]),
+            (5, 2..7, [2, 3, 4, 6]),
+            (1, 2..3, [2, 2, 2, 2]),
         ] {
-            let images = [Some(image::DynamicImage::new_rgb8(10, height))];
-            let layout = Layout::with_images(&diagram, 40, &images, kitty);
-            assert_eq!(layout.images.len(), 1);
-            assert_eq!(layout.images[0].rows, rows);
+            let lines = vec!["─".to_owned(); height];
+            let diagram = TuiMarkdown.render_with_text_diagrams(
+                source,
+                40,
+                &resources,
+                &BTreeMap::from([(0, lines.as_slice())]),
+            );
+            let layout = Layout::new(&diagram);
+            assert!(layout.images.is_empty());
+            assert!(layout.rows()[rows].iter().all(|row| row.cells.is_empty()));
             assert_eq!(
                 [2, 3, 4, 5].map(|line| layout.row_for_source_line(line)),
                 expected.map(Some)
             );
             assert_eq!(layout.row_for_source_line(1), Some(2));
         }
-        let without_raster = Layout::with_images(&diagram, 40, &[None], kitty);
-        assert_eq!(
-            [2, 3, 4, 5].map(|line| without_raster.row_for_source_line(line)),
-            [Some(2); 4]
-        );
-        let code = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, None)]);
+        let code = TuiMarkdown.render_with_text_diagrams(source, 40, &resources, &BTreeMap::new());
         let layout = Layout::new(&code);
         for line in 2..=5 {
             assert_eq!(layout.row_for_source_line(line), Some(line));

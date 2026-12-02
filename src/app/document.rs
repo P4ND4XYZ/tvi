@@ -138,25 +138,13 @@ impl Document {
         Some(departing.markdown_mut()?.display_input().1)
     }
 
-    pub(crate) fn restore_display_positions(
+    pub(crate) fn remap_diagram_positions(
         app: &mut App,
         text: &str,
-        expansions: &[Range<usize>],
-        uncertain: bool,
+        edits: &[(Range<usize>, Range<usize>)],
     ) {
         if let Some(markdown) = app.document.markdown_mut() {
-            markdown.restore_display_positions(
-                &mut app.viewport.anchor.byte,
-                text,
-                expansions,
-                uncertain,
-            );
-        }
-    }
-
-    pub(crate) fn collapse_diagram_positions(app: &mut App, text: &str, ranges: &[Range<usize>]) {
-        if let Some(markdown) = app.document.markdown_mut() {
-            markdown.collapse_diagram_positions(&mut app.viewport.anchor.byte, text, ranges);
+            markdown.remap_diagram_positions(&mut app.viewport.anchor, text, edits);
         }
     }
 

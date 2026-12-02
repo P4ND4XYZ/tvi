@@ -245,7 +245,7 @@ impl App {
             self.visual_line() && matches!(motion, Motion::LineUp | Motion::LineDown);
         let next = if source_vertical {
             // The source endpoint survives display changes, including when
-            // a Mermaid image replaces the code containing the cursor.
+            // a Mermaid diagram replaces the code containing the cursor.
             self.cursor_source()
                 .and_then(|point| self.move_source_line(grid, point.start, motion))
         } else if let Some(index) = self.cursor.point.and_then(|point| grid.index(point)) {
@@ -350,7 +350,6 @@ mod tests {
     use crate::{
         app::Action,
         markdown::{MarkdownRenderer, tui_markdown::TuiMarkdown},
-        terminal::ImageMode,
         ui::layout::Layout,
     };
 
@@ -461,54 +460,6 @@ mod tests {
             (Motion::LineUp, [(1, 1), (4, 1)]),
         ] {
             app.apply(Action::Move(motion), &layout, "");
-            assert_eq!(coordinates(&app), expected);
-        }
-    }
-
-    #[test]
-    fn line_selection_moves_in_source_order_after_mermaid_becomes_an_image() {
-        let source = "Before\n\n```mermaid\nflowchart TD\n A --> B\n```\n\nAfter\n";
-        let resources = TuiMarkdown.resources(source);
-        let code = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, None)]);
-        let code = Layout::new(&code);
-        let diagram = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, Some(0))]);
-        let images = [Some(image::DynamicImage::new_rgb8(10, 40))];
-        let image = Layout::with_images(
-            &diagram,
-            40,
-            &images,
-            ImageMode::Kitty {
-                cell_width: 10,
-                cell_height: 20,
-            },
-        );
-        let coordinates = |app: &App| {
-            app.document()
-                .markdown()
-                .unwrap()
-                .source_coordinates(app.visual_source().unwrap())
-        };
-
-        for (motion, character, expected) in [
-            (Motion::LineUp, "B", [(1, 1), (5, 1)]),
-            (Motion::LineDown, "A", [(4, 1), (9, 1)]),
-        ] {
-            let mut app = viewer(source, &code);
-            app.place_line_cursor(code.cursor_for_source_line(3));
-            app.apply(Action::StartVisualLine, &code, "");
-            let selected_point = app.cursor_source().unwrap();
-            assert_eq!(coordinates(&app), [(4, 1), (5, 1)]);
-            app.reflow(&image, image.len());
-            assert!(app.cursor_cell(image.cursor_grid().unwrap()).is_none());
-            assert_eq!(app.cursor_source(), Some(selected_point));
-            assert_eq!(coordinates(&app), [(4, 1), (5, 1)]);
-
-            app.apply(Action::Move(motion), &image, "");
-            let point = app.cursor_source().unwrap();
-            assert_eq!(&source[point.start..point.end], character);
-            assert_eq!(coordinates(&app), expected);
-            app.apply(Action::Move(motion), &image, "");
-            assert_eq!(app.cursor_source(), Some(point));
             assert_eq!(coordinates(&app), expected);
         }
     }

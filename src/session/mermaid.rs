@@ -1,9 +1,8 @@
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
-    ops::Range,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -14,121 +13,47 @@ use crate::{
     app::{App, Document},
     images::{self, Budget},
     logging::{self, Level},
-    markdown::{MarkdownResources, RenderedMarkdown, mermaid::extract, tui_markdown::TuiMarkdown},
-    mermaid::{Conversion, Failure, Mermaid, RasterLimits, TimeoutScope},
+    markdown::{
+        MarkdownResources, ReadyDiagram, RenderedMarkdown, SourceSpan, mermaid::extract,
+        tui_markdown::TuiMarkdown,
+    },
+    mermaid::{Conversion, Failure, Mermaid, TextDiagram, TimeoutScope},
     terminal::ImageMode,
-    ui::kitty_image_bounds,
+    ui::layout::diagram_width_matches,
 };
 
 mod worker;
-use worker::{Event, Kind, Request};
+use worker::{Event, Request};
 pub(super) use worker::{Jobs, Updates};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Viewport {
-    columns: u16,
-    cell_width: u16,
-    cell_height: u16,
+pub(super) struct Target {
+    document: u64,
+    epoch: u64,
 }
 
-impl Viewport {
-    pub(super) fn new(columns: u16, mode: ImageMode) -> Option<Self> {
-        let ImageMode::Kitty {
-            cell_width,
-            cell_height,
-        } = mode
-        else {
-            return None;
-        };
-        kitty_image_bounds(columns, cell_width, cell_height)?;
-        Some(Self {
-            columns,
-            cell_width,
-            cell_height,
-        })
-    }
-
-    fn limits(self, budget: Budget) -> RasterLimits {
-        let (width, height) = kitty_image_bounds(self.columns, self.cell_width, self.cell_height)
-            .expect("viewport was validated");
-        RasterLimits {
-            max_width: width.min(images::MAX_DIMENSION),
-            max_height: height.min(images::MAX_DIMENSION),
-            max_pixels: images::MAX_PIXELS,
-            remaining_rgba_bytes: budget.remaining_rgba_bytes(),
+impl Target {
+    pub(super) fn new(app: &App) -> Self {
+        Self {
+            document: app.document_id(),
+            epoch: app.display_epoch(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Target {
-    pub epoch: u64,
-    pub revision: u64,
-    pub viewport: Viewport,
 }
 
 pub(super) struct PreparedDisplay {
     pub document: RenderedMarkdown,
     pub images: Vec<Option<DynamicImage>>,
-    placements: Vec<Placement>,
-    raster_sizes: BTreeMap<usize, Viewport>,
-    budget: Budget,
+    pub(super) deferred: bool,
+    spans: BTreeMap<usize, SourceSpan>,
     batch: Option<Batch>,
     mermaid_failures: Cell<usize>,
 }
-
-impl PreparedDisplay {
-    #[cfg(test)]
-    fn has_pending_mermaid(&self) -> bool {
-        self.batch.is_some()
-    }
-
-    pub(super) fn watches_mermaid_viewport(&self) -> bool {
-        self.batch.is_some() || !self.raster_sizes.is_empty()
-    }
-
-    fn place_completed(
-        &mut self,
-        markdown: &str,
-        resources: &mut MarkdownResources,
-        added: Vec<(usize, DynamicImage)>,
-        viewport: Viewport,
-    ) -> Vec<Range<usize>> {
-        if added.is_empty() {
-            return Vec::new();
-        }
-        let mut removed = Vec::new();
-        // Code ranges are in the old display. Remove only ranges for newly
-        // placed diagrams; already-rendered diagrams occupy one empty line.
-        let mut ranges = self.document.expanded_diagrams.iter();
-        let mut decoded = added.into_iter().peekable();
-        for (ordinal, slot) in &mut self.placements {
-            if slot.is_none() {
-                let range = ranges.next();
-                if decoded.peek().is_some_and(|(id, _)| id == ordinal)
-                    && let Some((_, image)) = decoded.next()
-                {
-                    removed.extend(range.cloned());
-                    self.budget.charge(&image);
-                    *slot = Some(self.images.len());
-                    self.images.push(Some(image));
-                    self.raster_sizes.insert(*ordinal, viewport);
-                }
-            }
-        }
-        resources.successful_diagrams = Some(successful(&self.placements));
-        self.document = TuiMarkdown.render_with_diagrams(markdown, 0, resources, &self.placements);
-        removed
-    }
-}
-
-type Placement = (usize, Option<usize>);
 
 struct Batch {
     started: Arc<OnceLock<Instant>>,
     name: String,
     converted: usize,
-    cache_hits: usize,
     failures: usize,
 }
 
@@ -138,30 +63,25 @@ impl Batch {
             Level::Debug,
             "mermaid.summary",
             json!({
-                "document": self.name, "converted": self.converted, "cache_hits": self.cache_hits,
+                "document": self.name,
+                "converted": self.converted,
                 "fallbacks": self.failures,
                 "elapsed_ms": self.started.get().map_or(0, |start| start.elapsed().as_millis()),
             }),
         );
     }
 
-    fn record_diagram(
+    fn record_failure(
         &mut self,
         line: usize,
-        conversion: Conversion,
+        failure: Failure,
+        elapsed: Duration,
         timeout_limit: Option<Duration>,
         remaining: usize,
-    ) -> Option<DynamicImage> {
-        match conversion.result {
-            Ok(image) => {
-                if conversion.cache_hit {
-                    self.cache_hits += 1;
-                } else {
-                    self.converted += 1;
-                }
-                return Some(image);
-            }
-            Err(Failure::Timeout(scope)) => {
+    ) {
+        self.failures += 1;
+        match failure {
+            Failure::Timeout(scope) => {
                 let mut fields = json!({
                     "document": self.name,
                     "scope": match scope {
@@ -178,177 +98,106 @@ impl Batch {
                 }
                 logging::emit(Level::Warn, "mermaid.timeout", fields);
             }
-            Err(failure) => {
-                if let Some((stage, reason)) = failure.diagnostic() {
+            failure => {
+                if let Some(reason) = failure.diagnostic() {
                     logging::emit(
                         Level::Warn,
                         "mermaid.convert_failed",
                         json!({
-                            "document": self.name, "line": line, "stage": stage, "reason": reason,
-                            "elapsed_ms": conversion.elapsed.as_millis(), "fallback": "code",
+                            "document": self.name, "line": line, "stage": "convert", "reason": reason,
+                            "elapsed_ms": elapsed.as_millis(), "fallback": "code",
                         }),
                     );
                 }
             }
         }
-        self.failures += 1;
-        None
-    }
-
-    fn fail_remaining(&mut self, resources: &mut MarkdownResources) {
-        self.failures += resources.pending_diagrams.len() + resources.unshown_diagrams.len();
-        resources.pending_diagrams.clear();
-        resources.unshown_diagrams.clear();
     }
 }
 
-pub(super) fn prepare(app: &mut App, mode: ImageMode, render_mermaid: bool) -> PreparedDisplay {
+// Recreate the projection associated with saved positions before applying new
+// frame columns. Ready rows are held in document history, never on disk.
+pub(super) fn prepare(
+    app: &mut App,
+    mode: ImageMode,
+    renderer: Option<&Mermaid>,
+    jobs: &mut Jobs,
+) -> PreparedDisplay {
+    let target = Target::new(app);
     let Some((path, markdown, resources)) = Document::markdown_display_input(app) else {
         unreachable!("only Markdown documents use Markdown preparation");
     };
-    let mut budget = Budget::default();
-    // Local images keep their original indices and have priority in the shared budget.
     let images = if mode == ImageMode::Text {
         Vec::new()
     } else {
-        images::load(path, &resources.images, &mut budget)
+        images::load(path, &resources.images, &mut Budget::default())
     };
-    let render_mermaid = render_mermaid && mode != ImageMode::Text;
-    let previous = resources.successful_diagrams.take();
-    let pending = std::mem::take(&mut resources.pending_diagrams);
-    let unshown = std::mem::take(&mut resources.unshown_diagrams);
-    let mut placements = Vec::new();
-    if render_mermaid || previous.as_ref().is_some_and(|ids| !ids.is_empty()) {
-        for diagram in extract(markdown) {
-            let ordinal = diagram.ordinal;
-            let shown = previous
-                .as_ref()
-                .is_some_and(|ids| ids.binary_search(&ordinal).is_ok());
-            let retry =
-                render_mermaid && (previous.is_none() || pending.binary_search(&ordinal).is_ok());
-            // Both kinds of earlier success are cache-only, but only an already
-            // shown diagram needs position correction when expanding back to code.
-            let restore = render_mermaid && (shown || unshown.binary_search(&ordinal).is_ok());
-            if restore {
-                resources.unshown_diagrams.push(ordinal);
-            } else if retry {
-                resources.pending_diagrams.push(ordinal);
-            }
-            if shown || retry || restore {
-                placements.push((ordinal, None));
-            }
+    let mut batch = None;
+    let mut spans = BTreeMap::new();
+    if let Some(renderer) = renderer {
+        let diagrams = extract(markdown);
+        spans.extend(
+            diagrams
+                .iter()
+                .map(|diagram| (diagram.ordinal, diagram.span)),
+        );
+        let pending = resources
+            .pending_diagrams
+            .get_or_insert_with(|| spans.keys().copied().collect());
+        let diagrams: Vec<_> = diagrams
+            .into_iter()
+            .filter(|diagram| pending.contains(&diagram.ordinal))
+            .collect();
+        if !diagrams.is_empty() {
+            let started = Arc::new(OnceLock::new());
+            jobs.queue(Request {
+                target,
+                renderer: renderer.clone(),
+                diagrams,
+                started: Arc::clone(&started),
+            });
+            batch = Some(Batch {
+                started,
+                name: logging::basename(path),
+                converted: 0,
+                failures: 0,
+            });
         }
     }
-
-    let document = TuiMarkdown.render_with_diagrams(markdown, 0, resources, &placements);
-    let uncertain = document.expanded_diagrams.len() != placements.len();
-    let expansions = placements
-        .iter()
-        .zip(&document.expanded_diagrams)
-        .filter(|((ordinal, _), _)| {
-            previous
-                .as_ref()
-                .is_some_and(|ids| ids.binary_search(ordinal).is_ok())
-        })
-        .map(|(_, range)| range.clone())
-        .collect::<Vec<_>>();
-    let mut batch = Batch {
-        started: Arc::new(OnceLock::new()),
-        name: logging::basename(path),
-        converted: 0,
-        cache_hits: 0,
-        failures: 0,
-    };
-    if uncertain {
-        batch.fail_remaining(resources);
-        placements.clear();
-        batch.log();
-    }
-    resources.successful_diagrams = Some(Vec::new());
-    let failures = batch.failures;
-    let batch = (remaining(resources) != 0).then_some(batch);
-    Document::restore_display_positions(
-        app,
-        document.search_text(),
-        &expansions,
-        previous.is_some() && uncertain,
-    );
+    let document = render(markdown, resources, &resources.shown_diagrams);
     PreparedDisplay {
         document,
         images,
-        placements,
-        raster_sizes: BTreeMap::new(),
-        budget,
+        deferred: false,
+        spans,
         batch,
-        mermaid_failures: Cell::new(failures),
+        mermaid_failures: Cell::new(0),
     }
 }
 
-pub(super) fn queue(
-    app: &mut App,
-    display: &PreparedDisplay,
-    renderer: &Mermaid,
-    jobs: &mut Jobs,
-    target: Target,
-) {
-    if display.batch.is_none()
-        && display
-            .raster_sizes
-            .values()
-            .all(|&size| size == target.viewport)
-    {
-        return;
-    }
-    let Some((_, markdown, resources)) = Document::markdown_display_input(app) else {
-        return;
-    };
-    let mut initial = Vec::new();
-    let mut replacements = Vec::new();
-    for diagram in extract(markdown) {
-        let ordinal = diagram.ordinal;
-        if resources.pending_diagrams.binary_search(&ordinal).is_ok() {
-            initial.push((diagram, Kind::Initial));
-        } else if resources.unshown_diagrams.binary_search(&ordinal).is_ok() {
-            initial.push((diagram, Kind::Restore));
-        } else if display
-            .raster_sizes
-            .get(&ordinal)
-            .is_some_and(|&size| size != target.viewport)
-        {
-            replacements.push(diagram);
-        }
-    }
-    if !initial.is_empty() || !replacements.is_empty() {
-        jobs.queue(Request {
-            target,
-            renderer: renderer.clone(),
-            initial,
-            replacements,
-            budget: display.budget,
-            started: display
-                .batch
-                .as_ref()
-                .map_or_else(Arc::default, |batch| Arc::clone(&batch.started)),
-        });
-    }
-}
-
-fn successful(placements: &[Placement]) -> Vec<usize> {
-    placements
+fn render(
+    markdown: &str,
+    resources: &MarkdownResources,
+    shown: &BTreeSet<usize>,
+) -> RenderedMarkdown {
+    let rows = shown
         .iter()
-        .filter_map(|&(ordinal, slot)| slot.map(|_| ordinal))
-        .collect()
+        .filter_map(|id| Some((*id, resources.ready_diagrams.get(id)?.rows.as_slice())))
+        .collect();
+    TuiMarkdown.render_with_text_diagrams(markdown, 0, resources, &rows)
 }
 
-fn remaining(resources: &MarkdownResources) -> usize {
-    resources.pending_diagrams.len() + resources.unshown_diagrams.len()
-}
-
-fn pending_ids(resources: &mut MarkdownResources, kind: Kind) -> &mut Vec<usize> {
-    match kind {
-        Kind::Initial => &mut resources.pending_diagrams,
-        Kind::Restore => &mut resources.unshown_diagrams,
-        Kind::Replace => unreachable!("replacing a displayed diagram is not history work"),
+fn store_ready(resources: &mut MarkdownResources, ordinal: usize, diagram: TextDiagram) {
+    // Width fit is ordinary presentation, not a conversion error. Reject
+    // incompatible geometry even at large widths: padding cannot restore a
+    // label that moves a single border relative to the rest of the diagram.
+    if diagram_width_matches(&diagram.rows, diagram.width) {
+        resources.ready_diagrams.insert(
+            ordinal,
+            ReadyDiagram {
+                rows: diagram.rows,
+                width: diagram.width,
+            },
+        );
     }
 }
 
@@ -356,145 +205,86 @@ pub(super) fn archive_completed(
     resources: &mut MarkdownResources,
     completed: impl IntoIterator<Item = Updates>,
 ) {
-    let mut successes = Vec::new();
     for event in completed.into_iter().flat_map(|updates| updates.events) {
-        if let Event::Diagram {
-            ordinal,
-            kind,
-            conversion,
-            ..
-        } = event
-            && kind != Kind::Replace
-        {
-            let ids = pending_ids(resources, kind);
-            let Ok(pending) = ids.binary_search(&ordinal) else {
-                continue;
-            };
-            ids.remove(pending);
-            match conversion.result {
-                Ok(_) => successes.push(ordinal),
-                Err(Failure::Timeout(TimeoutScope::Document)) => {
-                    resources.pending_diagrams.clear();
-                    resources.unshown_diagrams.clear();
-                    break;
+        match event {
+            Event::Diagram {
+                ordinal,
+                conversion,
+                ..
+            } => {
+                let Some(pending) = resources.pending_diagrams.as_mut() else {
+                    continue;
+                };
+                if !pending.remove(&ordinal) {
+                    continue;
                 }
-                Err(_) => {}
+                match conversion.result {
+                    Ok(diagram) => store_ready(resources, ordinal, diagram),
+                    Err(Failure::Timeout(TimeoutScope::Document)) => pending.clear(),
+                    Err(_) => {}
+                }
+            }
+            Event::Stopped(_) => {
+                resources.pending_diagrams.get_or_insert_default().clear();
             }
         }
-    }
-    if !successes.is_empty() {
-        resources.unshown_diagrams.extend(successes);
-        resources.unshown_diagrams.sort_unstable();
     }
 }
 
 pub(super) fn publish(app: &mut App, display: &mut PreparedDisplay, updates: Updates) {
-    let Some((path, markdown, resources)) = Document::markdown_display_input(app) else {
+    if updates.target != Target::new(app) {
+        return;
+    }
+    let Some((_, _, resources)) = Document::markdown_display_input(app) else {
         return;
     };
-    let mut added = Vec::new();
-    let viewport = updates.target.viewport;
+    let Some(batch) = &mut display.batch else {
+        return;
+    };
     for event in updates.events {
+        let pending = resources.pending_diagrams.get_or_insert_default();
         match event {
             Event::Diagram {
-                kind: Kind::Replace,
                 ordinal,
                 line,
-                conversion,
-                timeout_limit,
-            } => match conversion.result {
-                Ok(image) => {
-                    let slot = display
-                        .placements
-                        .binary_search_by_key(&ordinal, |p| p.0)
-                        .ok()
-                        .and_then(|index| display.placements[index].1)
-                        .expect("replacement has a displayed slot in this epoch");
-                    display.budget.charge(&image);
-                    let old = display.images[slot]
-                        .replace(image)
-                        .expect("displayed slot has pixels");
-                    let released = old.as_bytes().len();
-                    drop(old);
-                    display.budget.release(released);
-                    updates.released.fetch_add(released, Ordering::Release);
-                    display.raster_sizes.insert(ordinal, viewport);
-                }
-                Err(Failure::Timeout(scope)) => logging::emit(
-                    Level::Warn,
-                    "mermaid.timeout",
-                    json!({
-                        "document": logging::basename(path),
-                        "line": line, "scope": match scope {
-                            TimeoutScope::Diagram => "diagram",
-                            TimeoutScope::Document => "document",
-                        },
-                        "limit_ms": timeout_limit.map(|limit| limit.as_millis()),
-                        "fallback": "keep_image",
-                    }),
-                ),
-                Err(failure) => {
-                    if let Some((stage, reason)) = failure.diagnostic() {
-                        logging::emit(
-                            Level::Warn,
-                            "mermaid.convert_failed",
-                            json!({
-                                "document": logging::basename(path), "line": line,
-                                "stage": stage, "reason": reason,
-                                "elapsed_ms": conversion.elapsed.as_millis(),
-                                "fallback": "keep_image",
-                            }),
-                        );
-                    }
-                }
-            },
-            Event::Diagram {
-                kind,
-                ordinal,
-                line,
-                conversion,
+                conversion: Conversion { result, elapsed },
                 timeout_limit,
             } => {
-                let Some(batch) = &mut display.batch else {
+                if !pending.remove(&ordinal) {
                     continue;
-                };
-                let ids = pending_ids(resources, kind);
-                let Ok(pending) = ids.binary_search(&ordinal) else {
-                    continue;
-                };
-                ids.remove(pending);
-                let document_timeout = matches!(
-                    conversion.result,
-                    Err(Failure::Timeout(TimeoutScope::Document))
+                }
+                match result {
+                    Ok(diagram) => {
+                        batch.converted += 1;
+                        store_ready(resources, ordinal, diagram);
+                    }
+                    Err(failure) => {
+                        batch.record_failure(line, failure, elapsed, timeout_limit, pending.len());
+                        if failure == Failure::Timeout(TimeoutScope::Document) {
+                            batch.failures += pending.len();
+                            pending.clear();
+                        }
+                    }
+                }
+            }
+            Event::Stopped(error) if !pending.is_empty() => {
+                logging::emit(
+                    Level::Warn,
+                    "mermaid.worker_failed",
+                    json!({
+                        "document": batch.name, "reason": error.map_or("stopped", io_reason), "fallback": "code",
+                    }),
                 );
-                if let Some(image) =
-                    batch.record_diagram(line, conversion, timeout_limit, remaining(resources))
-                {
-                    added.push((ordinal, image));
-                }
-                if document_timeout {
-                    batch.fail_remaining(resources);
-                }
+                batch.failures += pending.len();
+                pending.clear();
             }
-            Event::Stopped(error) => {
-                if let Some(batch) = &mut display.batch
-                    && remaining(resources) != 0
-                {
-                    logging::emit(
-                        Level::Warn,
-                        "mermaid.worker_failed",
-                        json!({
-                            "document": batch.name,
-                            "reason": error.map_or("stopped", io_reason),
-                            "fallback": "code",
-                        }),
-                    );
-                    batch.fail_remaining(resources);
-                }
-            }
+            Event::Stopped(_) => {}
         }
     }
-    if remaining(resources) == 0
+    if resources
+        .pending_diagrams
+        .as_ref()
+        .is_none_or(BTreeSet::is_empty)
         && let Some(batch) = display.batch.take()
     {
         batch.log();
@@ -502,10 +292,46 @@ pub(super) fn publish(app: &mut App, display: &mut PreparedDisplay, updates: Upd
             .mermaid_failures
             .set(display.mermaid_failures.get() + batch.failures);
     }
-    let removed = display.place_completed(markdown, resources, added, viewport);
-    if !removed.is_empty() {
-        Document::collapse_diagram_positions(app, display.document.search_text(), &removed);
+}
+
+pub(super) fn project(app: &mut App, display: &mut PreparedDisplay, columns: u16) {
+    let selection = app.visual_source();
+    let Some((_, markdown, resources)) = Document::markdown_display_input(app) else {
+        return;
+    };
+    display.deferred = false;
+    let shown = resources
+        .ready_diagrams
+        .iter()
+        .filter_map(|(&id, diagram)| {
+            let span = display.spans.get(&id)?;
+            if diagram.width > usize::from(columns) {
+                return None;
+            }
+            let blocked = !resources.shown_diagrams.contains(&id)
+                && selection.is_some_and(|selection| selection.intersects(*span));
+            display.deferred |= blocked;
+            (!blocked).then_some(id)
+        })
+        .collect();
+    if shown == resources.shown_diagrams {
+        return;
     }
+
+    let next = render(markdown, resources, &shown);
+    // Match by ordinal so collapse and expansion can occur in the same frame.
+    let edits: Vec<_> = display
+        .document
+        .diagram_ranges
+        .iter()
+        .filter_map(|(id, old)| {
+            let new = next.diagram_ranges.get(id)?;
+            (old.is_empty() != new.is_empty()).then(|| (old.clone(), new.clone()))
+        })
+        .collect();
+    resources.shown_diagrams = shown;
+    display.document = next;
+    Document::remap_diagram_positions(app, display.document.search_text(), &edits);
 }
 
 pub(super) fn show_notice(app: &mut App, display: &PreparedDisplay) {
@@ -518,1003 +344,478 @@ pub(super) fn show_notice(app: &mut App, display: &PreparedDisplay) {
 fn io_reason(kind: io::ErrorKind) -> &'static str {
     logging::io_reason(&io::Error::from(kind))
 }
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        app::{Action, Direction, Motion, ViewRows},
-        lua::Host,
-        mermaid::Limits,
-        session::{BODY_VIEW, Session, document_from_markdown, read_document},
-        ui::layout::Layout,
-    };
-    use ratatui::{Terminal, backend::TestBackend};
     use std::{
-        cell::RefCell,
-        fs,
         path::Path,
-        rc::Rc,
         sync::{
-            Mutex,
             atomic::{AtomicU64, AtomicUsize, Ordering},
             mpsc,
         },
         thread,
     };
 
-    const MODE: ImageMode = ImageMode::Kitty {
+    use super::super::{Session, document_from_markdown, read_document};
+    use super::*;
+    use crate::{
+        app::{Action, Direction},
+        colorscheme::Colorscheme,
+        mermaid::{Limits, TextFailure},
+        ui::{self, layout::Layout},
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const CODE: &str = "```mermaid\nflowchart TD\nA[開始] --> B[完了]\n```\n";
+    const KITTY: ImageMode = ImageMode::Kitty {
         cell_width: 10,
         cell_height: 20,
     };
-    const TEST_WAIT: Duration = Duration::from_secs(45);
-    const GATE_WAIT: Duration = Duration::from_secs(5);
 
-    fn fixture(markdown: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("source.md");
-        fs::write(&path, markdown).unwrap();
-        (root, path)
+    fn fixture(renderer: Mermaid, mode: ImageMode, source: &str) -> Session {
+        Session::with_images(
+            document_from_markdown(Path::new("example.md"), source.into()),
+            mode,
+            Some(renderer),
+        )
     }
 
-    fn session(path: &Path, renderer: Mermaid) -> Session {
-        Session::with_images(read_document(path).unwrap(), MODE, Some(renderer))
-    }
-
-    fn shot(columns: u16) -> Option<Viewport> {
-        Viewport::new(columns, MODE)
-    }
-
-    fn tick(state: &mut Session) {
-        if let Some(updates) = state.mermaid_jobs.poll() {
-            let viewport = updates.target.viewport;
-            state.receive_mermaid(updates);
-            state.publish_mermaid_for_frame(Some(viewport));
-        }
-    }
-
-    fn start(state: &mut Session, viewport: Option<Viewport>) {
-        drop(state.display());
-        state.sync_mermaid_viewport(viewport);
-        tick(state);
-    }
-
-    fn until(mut ready: impl FnMut() -> bool) {
-        let started = Instant::now();
-        while !ready() {
-            assert!(
-                started.elapsed() < TEST_WAIT,
-                "Mermaid test condition timed out"
-            );
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    fn settle(state: &mut Session) -> Rc<PreparedDisplay> {
-        until(|| {
-            tick(state);
-            !state.display().has_pending_mermaid()
-        });
-        state.display()
-    }
-
-    fn rgba(width: u32, height: u32) -> DynamicImage {
-        DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+    fn text_diagram(rows: &[&str], width: usize) -> TextDiagram {
+        TextDiagram {
+            rows: rows.iter().map(|row| (*row).to_owned()).collect(),
             width,
-            height,
-            image::Rgba([255, 0, 0, 128]),
-        ))
+        }
     }
 
-    // The outer loop's final size check still saw the old, confirmed geometry.
-    // Only the actual next frame is allowed to reveal a different geometry.
-    fn receive_last_result(state: &mut Session, columns: u16, mode: ImageMode) {
-        let viewport = Viewport::new(columns, mode);
-        state.sync_mermaid_viewport(viewport);
-        let mut received = None;
+    fn diagram() -> TextDiagram {
+        text_diagram(&["┌────┐", "│日本│", "└────┘"], 6)
+    }
+
+    fn gate() -> (mpsc::SyncSender<()>, impl Fn() + Send + Sync + 'static) {
+        let (send, receive) = mpsc::sync_channel(1);
+        let receive = std::sync::Mutex::new(receive);
+        (send, move || {
+            // Release on sender drop too, so a failed assertion cannot hang teardown.
+            let _ready = receive.lock().unwrap().recv_timeout(Duration::from_secs(8));
+        })
+    }
+
+    fn until(mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !predicate() {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not reach the expected state"
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn poll(state: &mut Session, columns: u16) {
+        if let Some(updates) = state.mermaid_jobs.poll() {
+            state.receive_mermaid(updates);
+            drop(state.prepare_markdown_frame(columns));
+        }
+    }
+
+    fn settle(state: &mut Session, columns: u16) {
+        drop(state.prepare_markdown_frame(columns));
         until(|| {
-            received = state.mermaid_jobs.poll();
-            received.is_some()
+            poll(state, columns);
+            state.display().batch.is_none()
         });
-        state.receive_mermaid(received.unwrap());
     }
 
-    fn mermaid_test_frame(
-        state: &mut Session,
-        columns: u16,
-        mode: ImageMode,
-        cells: crate::terminal::CellSizeStatus,
-    ) -> (Rc<PreparedDisplay>, Vec<u32>) {
-        let mut terminal = Terminal::new(TestBackend::new(columns, 24)).unwrap();
-        let mut drawn = None;
+    fn buffer(state: &mut Session, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let display = state.prepare_markdown_frame(width);
+        let mode = state.image_mode;
+        let layout = Layout::with_images(&display.document, width, &display.images, mode);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                let area = frame.area();
-                let display = state.prepare_markdown_frame(area.as_size(), mode, cells);
-                let layout =
-                    Layout::with_images(&display.document, area.width, &display.images, mode);
-                layout.draw_images(frame, area, 0);
-                let ids = layout.transmitted_ids().collect();
-                drop(layout);
-                drawn = Some((display, ids));
+                state.app.reflow(&layout, usize::from(height - 1));
+                ui::draw(
+                    frame,
+                    &state.app,
+                    &layout,
+                    false,
+                    None,
+                    &Colorscheme::default(),
+                );
             })
             .unwrap();
-        drawn.unwrap()
+        terminal.backend().buffer().clone()
     }
 
     #[test]
-    fn mermaid_first_frame_accepts_the_last_result_at_the_same_confirmed_size() {
-        use crate::terminal::CellSizeStatus::Ready;
-        let (_root, path) = fixture("```mermaid\nfirst\n```");
-        let renderer = Mermaid::scripted(|_, limits, _| Ok(rgba(limits.max_width, 20)));
-        let mut state = session(&path, renderer);
-        drop(state.display());
-        receive_last_result(&mut state, 16, MODE);
+    fn width_not_image_mode_or_height_projects_the_same_diagram() {
+        for mode in [ImageMode::Text, KITTY] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let worker_calls = Arc::clone(&calls);
+            let renderer = Mermaid::scripted(move |_, _| {
+                worker_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(diagram())
+            });
+            let mut state = fixture(renderer, mode, CODE);
+            settle(&mut state, 6);
+            let full = buffer(&mut state, 6, 4);
+            assert_eq!(full[(5, 0)].symbol(), "┐");
+            assert_eq!(full[(1, 1)].symbol(), "日");
+            assert_eq!(full[(3, 1)].symbol(), "本");
+            assert!(state.display().images.is_empty());
+            assert!(state.display().document.images.is_empty());
+            let shorter = buffer(&mut state, 6, 2);
+            assert_eq!(shorter[(5, 0)].symbol(), "┐");
 
-        let (display, drawn) = mermaid_test_frame(&mut state, 16, MODE, Ready);
-        assert_eq!(drawn.len(), 1);
-        assert_eq!(display.images[0].as_ref().unwrap().width(), 160);
-        assert!(!display.document.search_text().contains("first"));
-        assert_eq!(
+            let narrow = buffer(&mut state, 5, 4);
+            assert_eq!(narrow[(0, 0)].symbol(), "`");
+            assert!(state.display().document.search_text().contains("A[開始]"));
+            let wide_again = buffer(&mut state, 6, 4);
+            assert_eq!(wide_again[(5, 0)].symbol(), "┐");
+            assert_eq!(wide_again[(5, 2)].symbol(), "┘");
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn pending_completion_and_widening_respect_visual_spans() {
+        for complete_while_narrow in [false, true] {
+            let (release, wait) = gate();
+            let (entered, started) = mpsc::sync_channel(1);
+            let renderer = Mermaid::scripted(move |_, _| {
+                entered.send(()).unwrap();
+                wait();
+                Ok(diagram())
+            });
+            let mut state = fixture(renderer, ImageMode::Text, CODE);
+            let columns = if complete_while_narrow { 5 } else { 6 };
+            let display = state.prepare_markdown_frame(columns);
+            let layout = Layout::at_width(&display.document, columns);
+            assert!(display.document.search_text().contains("A[開始]"));
+            state.app.reflow(&layout, 6);
             state
                 .app
-                .markdown_resources()
-                .successful_diagrams
-                .as_deref(),
-            Some(&[0][..])
-        );
-        assert!(!display.has_pending_mermaid());
-    }
-
-    #[test]
-    fn mermaid_first_frame_discarded_handoff_leaves_no_image_or_position_change_and_restarts() {
-        use crate::terminal::CellSizeStatus::{Pending, Ready, Unconfirmed};
-        let larger_cells = ImageMode::Kitty {
-            cell_width: 12,
-            cell_height: 18,
-        };
-        for (columns, mode, cells, new_width) in [
-            (20, MODE, Ready, 200),
-            (16, larger_cells, Ready, 192),
-            (16, MODE, Pending, 160),
-            (16, MODE, Unconfirmed, 160),
-        ] {
-            let (_root, path) = fixture("before\n\n```mermaid\nfirst\n```\n\nlast needle");
-            let renderer = Mermaid::scripted(|_, limits, _| {
-                Ok(rgba(limits.max_width, limits.max_height / 160))
-            });
-            let mut state = session(&path, renderer);
-            let before = state.display();
-            let layout = Layout::with_images(&before.document, 16, &before.images, MODE);
-            let text = before.document.search_text();
-            state.app.reflow(&layout, 1);
-            state.apply(Action::StartSearch(Direction::Forward), &layout, text);
-            for ch in "needle".chars() {
-                state.apply(Action::Insert(ch), &layout, text);
-            }
-            state.apply(Action::Submit, &layout, text);
-            let search_before = state.app.highlights().1.cloned();
-            let text_before = text.to_owned();
-            let budget_before = before.budget.remaining_rgba_bytes();
+                .place_line_cursor(layout.cursor_for_source_line(1));
+            state.apply(
+                Action::StartVisualLine,
+                &layout,
+                display.document.search_text(),
+            );
+            let selection = state.app.visual_source().unwrap();
             drop(layout);
-            drop(before);
-            receive_last_result(&mut state, 16, MODE);
-
-            let (display, drawn) = mermaid_test_frame(&mut state, columns, mode, cells);
-            assert!(drawn.is_empty(), "{columns} columns, {mode:?}, {cells:?}");
-            assert!(display.images.is_empty());
-            assert_eq!(display.document.search_text(), text_before);
-            assert_eq!(display.budget.remaining_rgba_bytes(), budget_before);
-            assert_eq!(state.app.highlights().1.cloned(), search_before);
-            assert!(display.has_pending_mermaid());
-            assert_eq!(state.app.markdown_resources().pending_diagrams, [0]);
-            assert_eq!(
-                state
-                    .app
-                    .markdown_resources()
-                    .successful_diagrams
-                    .as_deref(),
-                Some(&[][..])
-            );
             drop(display);
+            assert!(state.mermaid_jobs.poll().is_none());
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Columns can change while the worker still owns its only attempt.
+            drop(state.prepare_markdown_frame(4));
+            release.send(()).unwrap();
+            settle(&mut state, columns);
 
-            receive_last_result(&mut state, columns, mode);
-            let (fresh, drawn) = mermaid_test_frame(&mut state, columns, mode, Ready);
-            assert_eq!(drawn.len(), 1);
-            let image = fresh.images[0].as_ref().unwrap();
-            assert_eq!(image.width(), new_width);
+            let display = state.prepare_markdown_frame(6);
+            assert!(display.deferred);
+            assert!(display.document.text_diagrams.is_empty());
+            assert_eq!(state.app.visual_source(), Some(selection));
+            let layout = Layout::at_width(&display.document, 6);
+            state.apply(Action::Cancel, &layout, display.document.search_text());
+            drop(layout);
+            drop(display);
             assert_eq!(
-                fresh.budget.remaining_rgba_bytes(),
-                budget_before - image.as_bytes().len()
-            );
-            assert!(!fresh.has_pending_mermaid());
-            assert!(!fresh.document.search_text().contains("first"));
-            assert_eq!(
-                state.app.highlights().1.unwrap().start,
-                fresh.document.search_text().find("needle").unwrap()
+                state.prepare_markdown_frame(6).document.text_diagrams.len(),
+                1
             );
         }
     }
 
     #[test]
-    fn kitty_layout_places_real_merman_after_invalid_fence_and_preserves_local_image() {
-        let (root, path) = fixture(concat!(
-            "![blue](blue.png)\n\n",
-            "```mermaid\nprivate invalid diagram\n```\n\n",
-            "```mermaid\nflowchart LR\n a[wide label] --> b[another wide label]\n```\n\nlast needle",
-        ));
-        image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 255]))
-            .save(root.path().join("blue.png"))
-            .unwrap();
-        let logs = root.path().join("logs");
-        let cache = root.path().join("svg-v1");
-        let mut state = session(&path, Mermaid::default().with_cache(cache.clone()));
-        let shown = logging::capture_for_test(&logs, || {
-            let initial = state.display();
-            assert_eq!(initial.document.images.len(), 1);
-            assert!(initial.document.search_text().contains("flowchart LR"));
-            drop(initial);
-            start(&mut state, shot(5));
-            settle(&mut state)
-        });
-        let text = shown.document.search_text();
-        assert!(text.contains("private invalid diagram"));
-        assert!(!text.contains("flowchart LR"));
+    fn a_halfwidth_voicing_mark_that_changes_geometry_keeps_source() {
+        let mut state = fixture(
+            Mermaid::scripted(|_, _| Ok(text_diagram(&["│ｶﾞA│"], 5))),
+            KITTY,
+            CODE,
+        );
+        settle(&mut state, 60);
+        let display = state.display();
+        assert!(display.document.text_diagrams.is_empty());
+        assert!(display.document.search_text().contains("A[開始]"));
         assert_eq!(
-            shown
-                .document
-                .images
+            display.mermaid_failures.get(),
+            0,
+            "geometry rejection is not a conversion error"
+        );
+    }
+
+    #[test]
+    fn real_conversion_skips_non_diagrams_and_keeps_the_normal_image()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("diagram.md");
+        let input = format!(
+            "```mermaid\nflowchart TD\nA[\n```\n\n\
+             ```mermaid\nradar-beta\naxis A, B\ncurve one{{1,2}}\n```\n\n\
+             ```mermaid\njourney\n    title A trip\n    section Start\n      Walk: 5: Me\n```\n\n\
+             ![caption](normal.png)\n\n{CODE}\nAfter"
+        );
+        std::fs::write(&path, &input)?;
+        image::RgbImage::from_pixel(10, 20, image::Rgb([30, 90, 180]))
+            .save(dir.path().join("normal.png"))?;
+        let mut state =
+            Session::with_images(read_document(&path)?, KITTY, Some(Mermaid::default()));
+        settle(&mut state, 60);
+        let display = state.display();
+        let search = display.document.search_text();
+        for code in ["A[", "radar-beta", "journey", "caption", "After"] {
+            assert!(search.contains(code), "{code}");
+        }
+        assert!(!search.contains("開始") && !search.contains("完了"));
+        assert_eq!(display.document.text_diagrams.len(), 1);
+        assert!(
+            display.document.text_diagrams[0]
+                .rows
                 .iter()
-                .map(|slot| slot.image)
-                .collect::<Vec<_>>(),
-            [0, 1]
+                .any(|row| row.contains("開始"))
         );
+        assert_eq!(display.images.len(), 1);
         assert_eq!(
-            *shown.images[0]
+            display.images[0]
                 .as_ref()
                 .unwrap()
-                .as_rgb8()
-                .unwrap()
-                .get_pixel(0, 0),
-            image::Rgb([0, 0, 255])
-        );
-        let diagram = shown.images[1].as_ref().unwrap().as_rgba8().unwrap();
-        assert_eq!(diagram.width(), 50);
-        assert!(diagram.height() <= 3200 && diagram.pixels().any(|px| px[3] != 0));
-        let saved = fs::read_dir(&cache)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "svg"))
-            .collect::<Vec<_>>();
-        assert_eq!(saved.len(), 1);
-        let natural = fs::read_to_string(&saved[0]).unwrap();
-        assert!(natural.contains("<svg") && natural.contains("http://www.w3.org/2000/svg"));
-
-        let layout = Layout::with_images(&shown.document, 5, &shown.images, MODE);
-        let rows = u16::try_from(layout.rows().len()).unwrap();
-        let mut terminal = Terminal::new(TestBackend::new(5, rows)).unwrap();
-        assert_eq!(layout.transmitted_ids().count(), 0);
-        terminal
-            .draw(|frame| layout.draw_images(frame, frame.area(), 0))
-            .unwrap();
-        assert_eq!(layout.transmitted_ids().count(), 2);
-
-        let raw = fs::read_to_string(logs.join("tvi.log")).unwrap();
-        let entries: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["event"], "mermaid.convert_failed");
-        assert_eq!(entries[0]["document"], "source.md");
-        assert_eq!(entries[0]["line"], 3);
-        assert_eq!(entries[0]["fallback"], "code");
-        assert!(matches!(
-            entries[0]["reason"].as_str(),
-            Some("invalid_or_unsupported_diagram" | "no_diagram")
-        ));
-        assert!(!raw.contains("private invalid diagram") && !raw.contains("another wide label"));
-        assert!(!raw.contains(&root.path().display().to_string().replace('\\', "\\\\")));
-        show_notice(&mut state.app, &shown);
-        assert_eq!(
-            state.app.notice(),
-            Some("Mermaidの図 1 件をコードで表示します")
-        );
-
-        let other = root.path().join("other.md");
-        fs::write(&other, "other document").unwrap();
-        // A valid cached SVG visibly different from Merman's output proves
-        // resize and history restoration do not regenerate layout.
-        let marker = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect width="100" height="40" fill="red"/></svg>"#;
-        fs::write(&saved[0], marker).unwrap();
-        drop(layout);
-        drop(shown);
-        start(&mut state, shot(8));
-        until(|| {
-            tick(&mut state);
-            state.display().images[1].as_ref().unwrap().width() == 80
-        });
-        let resized = state.display();
-        assert_eq!(resized.document.images[1].image, 1);
-        assert_eq!(
-            resized.images[1]
-                .as_ref()
-                .unwrap()
-                .as_rgba8()
-                .unwrap()
+                .to_rgb8()
                 .get_pixel(0, 0)
                 .0,
-            [255, 0, 0, 255]
+            [30, 90, 180]
         );
-        assert_eq!(fs::read_to_string(&saved[0]).unwrap(), marker);
-        let layout = Layout::with_images(&resized.document, 40, &resized.images, MODE);
-        let text = resized.document.search_text();
-        state.app.reflow(&layout, 1);
-        state.apply(Action::StartSearch(Direction::Forward), &layout, text);
-        for ch in "needle".chars() {
-            state.apply(Action::Insert(ch), &layout, text);
-        }
-        state.apply(Action::Submit, &layout, text);
-        assert_position(&mut state, &resized);
-        drop(layout);
-        drop(resized);
-
-        let state = RefCell::new(state);
-        state.open_file(BODY_VIEW, &other).unwrap();
-        {
-            let mut current = state.borrow_mut();
-            current.apply(Action::JumpBack, &[], "");
-            let code = current.display();
-            assert!(code.document.search_text().contains("flowchart LR"));
-            assert_eq!(code.images.len(), 1);
-            assert_position(&mut current, &code);
-            drop(code);
-            start(&mut current, shot(6));
-            let restored = settle(&mut current);
-            let image = restored.images[1].as_ref().unwrap().as_rgba8().unwrap();
-            assert_eq!(image.width(), 60);
-            assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
-            assert_position(&mut current, &restored);
-        }
-
-        // Corruption is not regenerated on history return. A new document
-        // with the same diagram, at a different path, repairs the shared entry.
-        fs::write(&saved[0], "broken SVG").unwrap();
-        state.open_file(BODY_VIEW, &other).unwrap();
-        {
-            let mut current = state.borrow_mut();
-            current.apply(Action::JumpBack, &[], "");
-            start(&mut current, shot(7));
-            let restored = settle(&mut current);
-            assert_eq!(restored.images.len(), 1);
-            assert!(restored.document.search_text().contains("flowchart LR"));
-            assert_eq!(fs::read_to_string(&saved[0]).unwrap(), "broken SVG");
-        }
-        fs::write(
-            &other,
-            "~~~mermaid\nflowchart LR\n a[wide label] --> b[another wide label]\n~~~",
-        )
-        .unwrap();
-        state.open_file(BODY_VIEW, &other).unwrap();
-        let mut current = state.borrow_mut();
-        start(&mut current, shot(4));
-        let repaired = settle(&mut current);
-        assert_eq!(repaired.images[0].as_ref().unwrap().width(), 40);
-        assert_eq!(fs::read_to_string(&saved[0]).unwrap(), natural);
-        drop(repaired);
-        drop(current);
-
-        // A fresh document also hits the same SVG. Depart after handoff but
-        // before the first frame, to exercise the unshown-success history path.
-        let shared = root.path().join("shared.md");
-        fs::copy(&other, &shared).unwrap();
-        fs::write(&saved[0], marker).unwrap();
-        state.open_file(BODY_VIEW, &shared).unwrap();
-        {
-            let mut current = state.borrow_mut();
-            drop(current.display());
-            receive_last_result(&mut current, 5, MODE);
-            assert!(current.display().images.is_empty());
-        }
-        state.open_file(BODY_VIEW, &path).unwrap();
-        let mut current = state.borrow_mut();
-        current.apply(Action::JumpBack, &[], "");
-        assert_eq!(current.app.markdown_resources().unshown_diagrams, [0]);
-        start(&mut current, shot(9));
-        let restored = settle(&mut current);
-        let image = restored.images[0].as_ref().unwrap().as_rgba8().unwrap();
-        assert_eq!(image.width(), 90);
-        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(display.document.images.len(), 1);
+        assert_eq!(display.document.images[0].image, 0);
+        assert_eq!(std::fs::read_to_string(path)?, input);
+        Ok(())
     }
 
     #[test]
-    fn text_mode_skips_images_and_never_invokes_mermaid() {
-        let (root, path) = fixture("![blue](blue.png)\n\n```mermaid\nflowchart LR\n a --> b\n```");
-        image::RgbImage::new(1, 1)
-            .save(root.path().join("blue.png"))
-            .unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let renderer = Mermaid::scripted({
-            let calls = Arc::clone(&calls);
-            move |_, _, _| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(rgba(1, 1))
-            }
-        });
-        let mut state = Session::with_images(
-            read_document(&path).unwrap(),
+    fn adjacent_matches_and_source_anchors_survive_width_changes_and_history() {
+        let source = format!("Before target\n\n{CODE}\nAfter target\n\nTrailing");
+        let mut state = fixture(
+            Mermaid::scripted(|_, _| Ok(diagram())),
             ImageMode::Text,
-            Some(renderer),
+            &source,
         );
-        start(&mut state, Viewport::new(40, ImageMode::Text));
-        let shown = state.display();
-        assert!(!shown.has_pending_mermaid() && shown.images.is_empty());
-        assert!(shown.document.search_text().contains("[img] blue"));
-        assert!(shown.document.search_text().contains("flowchart LR"));
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert!(state.mermaid_target.is_none());
-    }
-
-    #[test]
-    fn worker_receives_shared_bounds_and_charges_only_successful_rgba_after_local_images() {
-        let (root, path) = fixture(concat!(
-            "```mermaid\none\n```\n\n```mermaid\nerror\n```\n\n```mermaid\nthree\n```",
-            "\n\n![local](local.png)",
-        ));
-        image::RgbImage::new(2, 2)
-            .save(root.path().join("local.png"))
-            .unwrap();
-        let (send, observed) = mpsc::channel();
-        let renderer = Mermaid::scripted(move |src, limits, _| {
-            send.send((src.trim().to_owned(), limits)).unwrap();
-            if src.trim() == "error" {
-                Err(Failure::InvalidDiagram)
-            } else {
-                Ok(rgba(10, 20))
-            }
-        });
-        let mut state = session(&path, renderer);
-        start(
-            &mut state,
-            Viewport::new(
-                200,
-                ImageMode::Kitty {
-                    cell_width: 30,
-                    cell_height: 24,
-                },
-            ),
-        );
-        let shown = settle(&mut state);
-        let first = 64 * 1024 * 1024 - 12; // 2 by 2, RGB8 local image.
-        for (name, remaining) in [
-            ("one", first),
-            ("error", first - 800),
-            ("three", first - 800),
-        ] {
-            let (src, lim) = observed.recv_timeout(GATE_WAIT).unwrap();
-            assert_eq!(src, name);
-            assert_eq!((lim.max_width, lim.max_height), (4096, 3200));
-            assert_eq!(lim.max_pixels, 4 * 1024 * 1024);
-            assert_eq!(lim.remaining_rgba_bytes, remaining);
-        }
-        assert_eq!(shown.budget.remaining_rgba_bytes(), first - 1600);
-        assert_eq!(
-            shown
-                .document
-                .images
-                .iter()
-                .map(|slot| slot.image)
-                .collect::<Vec<_>>(),
-            [1, 2, 0]
-        );
-    }
-
-    #[test]
-    fn navigation_and_search_are_corrected_when_replacing_code_and_restoring_it_from_history() {
-        let (root, path) = fixture("first\n\n```mermaid\ngate\n```\n\nlast needle");
-        let other = root.path().join("other.md");
-        fs::write(&other, "other document").unwrap();
-        let (entered_tx, entered) = mpsc::channel();
-        let (release, release_rx) = mpsc::channel();
-        let gate = Mutex::new(release_rx);
-        let renderer = Mermaid::scripted(move |_, _, _| {
-            entered_tx.send(()).unwrap();
-            gate.lock().unwrap().recv_timeout(GATE_WAIT).unwrap();
-            Ok(rgba(20, 60))
-        });
-        let mut state = session(&path, renderer);
-        start(&mut state, shot(40));
-        entered.recv_timeout(GATE_WAIT).unwrap();
-        let initial = state.display();
-        let text = initial.document.search_text();
-        assert!(text.contains("gate"));
-        let layout = Layout::with_images(&initial.document, 40, &initial.images, MODE);
-        state.app.reflow(&layout, 1);
-        state.apply(Action::Move(Motion::LineDown), &layout, text);
+        settle(&mut state, 6);
+        let initial_id = state.app.document_id();
+        let display = state.display();
+        let layout = Layout::at_width(&display.document, 6);
+        state.app.reflow(&layout, 3);
+        let text = display.document.search_text();
         state.apply(Action::StartSearch(Direction::Forward), &layout, text);
-        for ch in "needle".chars() {
+        for ch in "target".chars() {
             state.apply(Action::Insert(ch), &layout, text);
         }
         state.apply(Action::Submit, &layout, text);
-        assert_position(&mut state, &initial);
+        state.apply(Action::RepeatSearch { reverse: false }, &layout, text);
+        assert_eq!(state.app.search_selection(), Some((2, 2)));
         drop(layout);
-        drop(initial);
-        release.send(()).unwrap();
+        drop(display);
 
-        let rendered = settle(&mut state);
-        assert!(!rendered.document.search_text().contains("gate"));
-        assert_eq!(rendered.document.images.len(), 1);
-        assert_position(&mut state, &rendered);
-
-        let state = RefCell::new(state);
-        state.open_file(BODY_VIEW, &other).unwrap();
-        let mut current = state.borrow_mut();
-        current.apply(Action::JumpBack, &[], "");
-        let before_restore = current.display();
-        assert!(before_restore.document.search_text().contains("gate"));
-        assert!(before_restore.document.images.is_empty());
-        assert_position(&mut current, &before_restore);
-        drop(before_restore);
-        start(&mut current, shot(40));
-        let restored = settle(&mut current);
-        assert!(restored.document.search_text().contains("gate"));
-        assert!(restored.document.images.is_empty());
-        assert_position(&mut current, &restored);
-    }
-
-    fn assert_position(state: &mut Session, display: &PreparedDisplay) {
-        let text = display.document.search_text();
-        let layout = Layout::with_images(&display.document, 40, &display.images, MODE);
-        state.app.reflow(&layout, 1);
-        assert_eq!(
-            layout.anchor_at(state.app.top_row()).unwrap().byte,
-            text.find("last needle").unwrap()
-        );
-        assert_eq!(state.app.search_query(), "needle");
-        assert_eq!(state.app.search_selection(), Some((1, 1)));
-        assert_eq!(
-            state.app.highlights().1.unwrap().start,
-            text.find("needle").unwrap()
-        );
-    }
-
-    #[test]
-    fn history_does_not_retry_buffered_success_or_failure() {
-        let (root, path) = fixture("```mermaid\nsuccess\n```\n\n```mermaid\ninvalid\n```");
-        let other = root.path().join("other.md");
-        fs::write(&other, "other document").unwrap();
-        let renderer = Mermaid::scripted(|source, _, _| {
-            if source.trim() == "success" {
-                Ok(rgba(1, 1))
-            } else {
-                Err(Failure::InvalidDiagram)
-            }
-        });
-        let session = RefCell::new(session(&path, renderer));
-        {
-            let mut current = session.borrow_mut();
-            start(&mut current, shot(40));
-            until(|| current.mermaid_jobs.finished_with_receiver());
-            assert_eq!(current.app.markdown_resources().pending_diagrams, [0, 1]);
-            assert!(current.display().document.images.is_empty());
-        }
-        session.open_file(BODY_VIEW, &other).unwrap();
-        let mut current = session.borrow_mut();
-        current.apply(Action::JumpBack, &[], "");
-        assert_eq!(current.app.markdown_resources().unshown_diagrams, [0]);
-        assert!(current.app.markdown_resources().pending_diagrams.is_empty());
-        let before_restore = current.display();
-        assert!(before_restore.has_pending_mermaid());
-        drop(before_restore);
-        start(&mut current, shot(40));
-        let restored = settle(&mut current);
-        assert!(restored.document.images.is_empty() && !restored.has_pending_mermaid());
-        assert!(restored.document.search_text().contains("success"));
-        assert!(restored.document.search_text().contains("invalid"));
-    }
-
-    #[test]
-    fn history_restarts_only_the_interrupted_conversion_without_waiting_for_it() {
-        let (root, path) = fixture(concat!(
-            "```mermaid\nfirst\n```\n\n```mermaid\ninvalid\n```",
-            "\n\n```mermaid\ninterrupted\n```",
+        let assert_position = |state: &mut Session, columns, diagrams| {
+            let display = state.prepare_markdown_frame(columns);
+            assert_eq!(display.document.text_diagrams.len(), diagrams);
+            let text = display.document.search_text();
+            let layout = Layout::at_width(&display.document, columns);
+            state.app.reflow(&layout, 3);
+            assert_eq!(state.app.search_selection(), Some((2, 2)));
+            let hit = state.app.highlights().1.unwrap().start;
+            assert_eq!(hit, text.rfind("target").unwrap());
+            let row = layout.row_for_offset(hit).unwrap();
+            assert!((state.app.top_row()..state.app.top_row() + 3).contains(&row));
+            let after = source
+                .lines()
+                .position(|line| line.starts_with("After"))
+                .unwrap();
+            let cell = layout.cursor_for_source_line(after).unwrap();
+            assert_eq!(cell.source.start, source.find("After").unwrap());
+        };
+        assert_position(&mut state, 5, 0);
+        assert_position(&mut state, 6, 1);
+        state.app.open_document(document_from_markdown(
+            Path::new("other.md"),
+            "Other".into(),
         ));
-        let other = root.path().join("other.md");
-        fs::write(&other, "other document").unwrap();
-        let (entered, calls) = mpsc::channel();
-        let (release, release_rx) = mpsc::channel();
-        let (exited, exit_rx) = mpsc::channel();
-        let gate = Mutex::new(Some(release_rx));
-        let renderer = Mermaid::scripted(move |source, _, control| {
-            let source = source.trim();
-            entered.send(source.to_owned()).unwrap();
-            match source {
-                "invalid" => Err(Failure::InvalidDiagram),
-                "interrupted" => {
-                    if let Some(rx) = gate.lock().unwrap().take() {
-                        rx.recv_timeout(GATE_WAIT).unwrap();
-                        exited.send(control.is_cancelled()).unwrap();
-                    }
-                    Ok(rgba(1, 1))
+        state.archive_markdown(initial_id);
+        let display = state.display();
+        let layout = Layout::at_width(&display.document, 5);
+        state.apply(Action::JumpBack, &layout, display.document.search_text());
+        assert_eq!(state.app.document_id(), initial_id);
+        assert_position(&mut state, 5, 0);
+        assert_position(&mut state, 6, 1);
+    }
+
+    #[test]
+    fn reload_cancels_started_work_and_rejects_old_generation() {
+        let (release, wait) = gate();
+        let (enter, entered) = mpsc::sync_channel(1);
+        let seen_cancel = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::clone(&seen_cancel);
+        let renderer = Mermaid::scripted(move |source, control| {
+            if source.contains("old") {
+                enter.send(()).unwrap();
+                wait();
+                if control.is_cancelled() {
+                    cancelled.fetch_add(1, Ordering::Relaxed);
                 }
-                _ => Ok(rgba(1, 1)),
+                Ok(text_diagram(&["OLD"], 3))
+            } else {
+                Ok(text_diagram(&["NEW"], 3))
             }
         });
-        let session = RefCell::new(session(&path, renderer));
-        {
-            let mut current = session.borrow_mut();
-            start(&mut current, shot(40));
-            for source in ["first", "invalid", "interrupted"] {
-                assert_eq!(calls.recv_timeout(GATE_WAIT).unwrap(), source);
-            }
-            tick(&mut current);
-            assert_eq!(current.display().document.images.len(), 1);
-            assert_eq!(current.app.markdown_resources().pending_diagrams, [2]);
-        }
-
-        session.open_file(BODY_VIEW, &other).unwrap();
-        let mut current = session.borrow_mut();
-        assert_eq!(current.display().document.search_text(), "other document");
-        current.apply(Action::JumpBack, &[], "");
-        assert_eq!(
-            current
-                .app
-                .markdown_resources()
-                .successful_diagrams
-                .as_deref(),
-            Some(&[0][..])
-        );
-        assert_eq!(current.app.markdown_resources().pending_diagrams, [2]);
-        start(&mut current, shot(40));
-        assert!(
-            calls.try_recv().is_err(),
-            "replacement started before old worker finished"
-        );
+        let mut state = fixture(renderer, ImageMode::Text, "```mermaid\nold\n```");
+        let old_target = Target::new(&state.app);
+        drop(state.prepare_markdown_frame(6));
+        assert!(state.mermaid_jobs.poll().is_none());
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.clear_markdown();
+        state.app.replace_document(document_from_markdown(
+            Path::new("example.md"),
+            "```mermaid\nnew\n```".into(),
+        ));
+        let display = state.prepare_markdown_frame(6);
+        assert!(display.document.search_text().contains("new"));
+        drop(display);
+        state.receive_mermaid(Updates {
+            target: old_target,
+            events: vec![Event::Diagram {
+                ordinal: 0,
+                line: 1,
+                timeout_limit: None,
+                conversion: Conversion {
+                    result: Ok(text_diagram(&["STALE"], 5)),
+                    elapsed: Duration::ZERO,
+                },
+            }],
+        });
+        assert!(state.mermaid_received.is_none());
         release.send(()).unwrap();
-        assert!(exit_rx.recv_timeout(GATE_WAIT).unwrap());
-        let restored = settle(&mut current);
-        assert_eq!(calls.recv_timeout(GATE_WAIT).unwrap(), "interrupted");
-        assert!(calls.try_recv().is_err());
-        let text = restored.document.search_text();
-        assert!(
-            text.contains("first") && text.contains("invalid") && !text.contains("interrupted")
-        );
-        assert_eq!(restored.document.images.len(), 1);
+        settle(&mut state, 6);
+        assert_eq!(state.display().document.text_diagrams[0].rows, ["NEW"]);
+        assert_eq!(seen_cancel.load(Ordering::Relaxed), 1);
     }
 
     #[test]
-    fn resize_waits_for_confirmed_viewport_and_restarts_unshown_work_at_new_size() {
-        let (_root, path) = fixture("```mermaid\nfirst\n```");
-        let (entered, observed) = mpsc::channel();
-        let (unblock, gate) = mpsc::channel();
-        let (exited, exit_rx) = mpsc::channel();
-        let gate = Mutex::new(Some(gate));
-        let renderer = Mermaid::scripted(move |_, lim, control| {
-            entered.send((lim.max_width, lim.max_height)).unwrap();
-            if let Some(gate) = gate.lock().unwrap().take() {
-                gate.recv_timeout(GATE_WAIT).unwrap();
-                exited.send(control.is_cancelled()).unwrap();
-            }
-            Ok(rgba(lim.max_width, 1))
-        });
-        let mut state = session(&path, renderer);
-        start(&mut state, shot(0));
-        assert!(state.display().has_pending_mermaid());
-        assert!(observed.try_recv().is_err());
-        start(&mut state, shot(40));
-        assert_eq!(observed.recv_timeout(GATE_WAIT).unwrap(), (400, 3200));
-
-        // After size detection, old cell sizes aren't valid for a new job.
-        state.sync_mermaid_viewport(None);
-        tick(&mut state);
-        assert!(state.display().document.images.is_empty());
-        state.sync_mermaid_viewport(shot(12));
-        tick(&mut state);
-        let new_view = Viewport::new(
-            10,
-            ImageMode::Kitty {
-                cell_width: 8,
-                cell_height: 12,
-            },
-        );
-        state.sync_mermaid_viewport(new_view);
-        tick(&mut state);
-        assert!(observed.try_recv().is_err());
-        unblock.send(()).unwrap();
-        assert!(exit_rx.recv_timeout(GATE_WAIT).unwrap());
-        let shown = settle(&mut state);
-        assert_eq!(observed.recv_timeout(GATE_WAIT).unwrap(), (80, 1920));
-        assert_eq!(shown.images[0].as_ref().unwrap().width(), 80);
-
-        // An already published image keeps its slot and pixels until its replacement.
-        state.sync_mermaid_viewport(shot(3));
-        assert!(Rc::ptr_eq(&shown, &state.display()));
-        assert!(observed.try_recv().is_err());
-    }
-
-    #[test]
-    fn mermaid_replacement_waits_for_the_matching_frame_then_swaps_one_slot() {
-        use crate::terminal::CellSizeStatus::{Pending, Ready};
-        let (_root, path) = fixture("~~~mermaid\nfirst\n~~~");
-        let now = Arc::new(AtomicU64::new(0));
-        let (observed, calls) = mpsc::channel();
-        let renderer = with_test_clock(
-            Mermaid::scripted(move |_, lim, _| {
-                observed
-                    .send((lim.max_width, lim.remaining_rgba_bytes))
-                    .unwrap();
-                if lim.max_width == 320 {
-                    Err(Failure::RasterBudget)
-                } else {
-                    Ok(rgba(lim.max_width, 1))
-                }
-            }),
-            Arc::clone(&now),
-        );
-        let mut state = session(&path, renderer);
-        let full_budget = Budget::default().remaining_rgba_bytes();
-        start(&mut state, shot(16));
-        drop(settle(&mut state));
-        assert_eq!(calls.recv_timeout(GATE_WAIT).unwrap(), (160, full_budget));
-        let (_, old_ids) = mermaid_test_frame(&mut state, 16, MODE, Ready);
-        assert_eq!(old_ids.len(), 1);
-        now.store(31, Ordering::Relaxed);
-
-        for (columns, cells) in [(20, Pending), (24, Ready)] {
-            receive_last_result(&mut state, 20, MODE);
-            assert_eq!(
-                calls.recv_timeout(GATE_WAIT).unwrap(),
-                (200, full_budget - 640)
-            );
-            let (provisional, ids) = mermaid_test_frame(&mut state, columns, MODE, cells);
-            assert_eq!(ids.len(), 1);
-            assert_eq!(provisional.images[0].as_ref().unwrap().width(), 160);
-            assert_eq!(provisional.budget.remaining_rgba_bytes(), full_budget - 640);
-        }
-
-        receive_last_result(&mut state, 24, MODE);
-        assert_eq!(
-            calls.recv_timeout(GATE_WAIT).unwrap(),
-            (240, full_budget - 640)
-        );
-        let (fresh, ids) = mermaid_test_frame(&mut state, 24, MODE, Ready);
-        assert_eq!(ids.len(), 1);
-        assert_ne!(ids, old_ids);
-        assert_eq!(fresh.document.images[0].image, 0);
-        assert_eq!(fresh.images.len(), 1);
-        assert_eq!(fresh.images[0].as_ref().unwrap().width(), 240);
-        assert_eq!(fresh.budget.remaining_rgba_bytes(), full_budget - 960);
-        drop(fresh);
-
-        receive_last_result(&mut state, 32, MODE);
-        assert_eq!(
-            calls.recv_timeout(GATE_WAIT).unwrap(),
-            (320, full_budget - 960)
-        );
-        let (kept, _) = mermaid_test_frame(&mut state, 32, MODE, Ready);
-        assert_eq!(kept.images[0].as_ref().unwrap().width(), 240);
-        assert_eq!(kept.budget.remaining_rgba_bytes(), full_budget - 960);
-        assert!(!kept.document.search_text().contains("first"));
-    }
-
-    #[test]
-    fn resize_processes_the_unshown_tail_before_replacing_an_existing_diagram() {
-        for expired in [false, true] {
-            let (_root, path) = fixture("~~~mermaid\nfirst\n~~~\n\n~~~mermaid\ntail\n~~~");
+    fn fake_clock_discards_late_results_and_distinguishes_both_deadline_scopes() {
+        for (per_document, expected_calls, expected_diagrams) in [(30, 2, 1), (7, 1, 0)] {
             let now = Arc::new(AtomicU64::new(0));
-            let (entered, calls) = mpsc::channel();
-            let (release, recv) = mpsc::channel();
-            let gate = Mutex::new(Some(recv));
-            let renderer = with_test_clock(
-                Mermaid::scripted(move |source, lim, control| {
-                    entered
-                        .send((source.trim().to_owned(), lim.max_width))
-                        .unwrap();
-                    if source.trim() == "tail"
-                        && let Some(recv) = gate.lock().unwrap().take()
-                    {
-                        recv.recv_timeout(GATE_WAIT).unwrap();
-                        assert!(control.is_cancelled());
-                    }
-                    Ok(rgba(lim.max_width, 1))
-                }),
-                Arc::clone(&now),
+            let source_clock = Arc::clone(&now);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let origin = Instant::now();
+            let renderer = Mermaid::scripted(move |source, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                if source.contains("slow") {
+                    now.store(10, Ordering::Relaxed);
+                }
+                Ok(diagram())
+            })
+            .with_clock(
+                Limits {
+                    per_diagram: Duration::from_millis(5),
+                    per_document: Duration::from_millis(per_document),
+                },
+                move || origin + Duration::from_millis(source_clock.load(Ordering::Relaxed)),
             );
-            let mut state = session(&path, renderer);
-            start(&mut state, shot(16));
-            for name in ["first", "tail"] {
-                assert_eq!(calls.recv_timeout(GATE_WAIT).unwrap(), (name.into(), 160));
-            }
-            tick(&mut state);
-            let before = state.display();
-            assert_eq!(before.images[0].as_ref().unwrap().width(), 160);
-            assert!(before.document.search_text().contains("tail"));
-            drop(before);
-
-            state.sync_mermaid_viewport(shot(10));
-            now.store(if expired { 31 } else { 1 }, Ordering::Relaxed);
-            release.send(()).unwrap();
-            until(|| {
-                tick(&mut state);
-                let display = state.display();
-                !display.has_pending_mermaid() && display.images[0].as_ref().unwrap().width() == 100
-            });
-            let after = state.display();
-            if !expired {
-                assert_eq!(calls.recv_timeout(GATE_WAIT).unwrap(), ("tail".into(), 100));
-                assert_eq!(after.images[1].as_ref().unwrap().width(), 100);
-            }
+            let mut state = fixture(
+                renderer,
+                ImageMode::Text,
+                &format!("```mermaid\nslow\n```\n\n{CODE}"),
+            );
+            settle(&mut state, 10);
+            let display = state.display();
+            assert_eq!(display.document.text_diagrams.len(), expected_diagrams);
+            assert!(display.document.search_text().contains("slow"));
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
             assert_eq!(
-                calls.recv_timeout(GATE_WAIT).unwrap(),
-                ("first".into(), 100)
+                display.mermaid_failures.get(),
+                if per_document == 7 { 2 } else { 1 }
             );
-            assert!(calls.try_recv().is_err());
-            assert_eq!(after.document.search_text().contains("tail"), expired);
-            assert_eq!(after.images.len(), if expired { 1 } else { 2 });
         }
     }
 
     #[test]
-    fn stale_images_and_completion_are_rejected_after_resize_or_reload() {
-        for reload in [false, true] {
-            let (_root, path) = fixture("```mermaid\nold\n```");
-            let renderer = Mermaid::scripted(|_, lim, _| Ok(rgba(lim.max_width, 1)));
-            let mut state = session(&path, renderer);
-            start(&mut state, shot(40));
-            until(|| state.mermaid_jobs.finished_with_receiver());
-            let old_updates = state.mermaid_jobs.poll().unwrap();
-            assert_eq!(old_updates.events.len(), 2, "one image and one completion");
-            if reload {
-                // The watcher closes the old handoff before replacing the same file.
-                state.clear_markdown();
-                state
-                    .app
-                    .replace_document(document_from_markdown(&path, "```mermaid\nnew\n```".into()));
-                drop(state.display());
-            } else {
-                state.sync_mermaid_viewport(None);
-            }
-            state.sync_mermaid_viewport(shot(10));
-            state.receive_mermaid(old_updates);
-            assert_eq!(state.app.markdown_resources().pending_diagrams, [0]);
-            assert!(state.display().document.images.is_empty());
-            let shown = settle(&mut state);
-            assert_eq!(shown.images[0].as_ref().unwrap().width(), 100);
-        }
-    }
-
-    #[test]
-    fn a_resize_does_not_reset_an_already_started_document_deadline() {
-        let (root, path) = fixture("```mermaid\nfirst\n```\n\n```mermaid\ntail\n```");
-        let now = Arc::new(AtomicU64::new(0));
-        let (entered, observed) = mpsc::channel();
-        let (release, gate) = mpsc::channel();
-        let gate = Mutex::new(Some(gate));
-        let renderer = with_test_clock(
-            Mermaid::scripted(move |source, _, _| {
-                entered.send(source.trim().to_owned()).unwrap();
-                if let Some(gate) = gate.lock().unwrap().take() {
-                    gate.recv_timeout(GATE_WAIT).unwrap();
-                }
-                Ok(rgba(1, 1))
+    fn a_failed_attempt_does_not_retry_on_return_from_history() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let mut state = fixture(
+            Mermaid::scripted(move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Err(TextFailure::InvalidDiagram)
             }),
-            Arc::clone(&now),
+            ImageMode::Text,
+            CODE,
         );
-        let mut state = session(&path, renderer);
-        start(&mut state, shot(40));
-        assert_eq!(observed.recv_timeout(GATE_WAIT).unwrap(), "first");
-        state.sync_mermaid_viewport(shot(10));
-        now.store(31, Ordering::Relaxed);
-        release.send(()).unwrap();
-        let logs = root.path().join("logs");
-        let shown = logging::capture_for_test(&logs, || settle(&mut state));
-        assert!(shown.document.images.is_empty());
-        assert_eq!(shown.mermaid_failures.get(), 2);
-        assert!(observed.try_recv().is_err());
-        let raw = fs::read_to_string(logs.join("tvi.log")).unwrap();
-        let records: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["event"], "mermaid.timeout");
-        assert_eq!(records[0]["scope"], "document");
-        assert_eq!(records[0]["remaining"], 2);
-    }
-
-    #[test]
-    fn deadline_rejects_late_rgba_and_only_diagram_timeout_allows_the_next_conversion() {
-        let (root, path) = fixture(concat!(
-            "```mermaid\nslow\n```\n\n```mermaid\nok\n```",
-            "\n\n```mermaid\nlate\n```\n\n```mermaid\ntail\n```",
+        settle(&mut state, 20);
+        let id = state.app.document_id();
+        state.app.open_document(document_from_markdown(
+            Path::new("other.md"),
+            "Other".into(),
         ));
-        let now = Arc::new(AtomicU64::new(0));
-        let (entered, calls) = mpsc::channel();
-        let render_time = Arc::clone(&now);
-        let renderer = with_test_clock(
-            Mermaid::scripted(move |source, _, _| {
-                let name = source.trim();
-                entered.send(name.to_owned()).unwrap();
-                match name {
-                    "slow" => {
-                        render_time.fetch_add(11, Ordering::Relaxed);
-                    }
-                    "late" => {
-                        render_time.fetch_add(20, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-                Ok(rgba(1, 1))
-            }),
-            Arc::clone(&now),
+        state.archive_markdown(id);
+        let display = state.display();
+        state.apply(
+            Action::JumpBack,
+            &Layout::at_width(&display.document, 20),
+            display.document.search_text(),
         );
-        let mut state = session(&path, renderer);
-        drop(state.display());
-        state.sync_mermaid_viewport(shot(40));
-        now.store(100, Ordering::Relaxed); // Time spent preparing/queued does not count.
-        let log_dir = root.path().join("logs");
-        let shown = logging::capture_for_test(&log_dir, || settle(&mut state));
-        let text = shown.document.search_text();
-        assert!(text.contains("slow") && text.contains("late") && text.contains("tail"));
-        assert!(!text.contains("\nok\n"));
-        assert_eq!(shown.document.images.len(), 1);
-        assert_eq!(shown.mermaid_failures.get(), 3);
-        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["slow", "ok", "late"]);
-        let raw = fs::read_to_string(log_dir.join("tvi.log")).unwrap();
-        let logs: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(logs.len(), 2);
-        assert_eq!(logs[0]["event"], "mermaid.timeout");
-        assert_eq!(logs[0]["scope"], "diagram");
-        assert_eq!(logs[0]["line"], 1);
-        assert_eq!(logs[0]["limit_ms"], 10);
-        assert_eq!(logs[1]["event"], "mermaid.timeout");
-        assert_eq!(logs[1]["scope"], "document");
-        assert_eq!(logs[1]["remaining"], 2);
-        assert_eq!(logs[1]["limit_ms"], 30);
+        settle(&mut state, 20);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(state.display().document.text_diagrams.is_empty());
     }
 
     #[test]
-    fn buffered_document_timeout_does_not_restart_history_tail() {
-        let (root, path) = fixture("```mermaid\nlate\n```\n\n```mermaid\ntail\n```");
-        let other = root.path().join("other.md");
-        fs::write(&other, "other document").unwrap();
-        let now = Arc::new(AtomicU64::new(0));
-        let render_time = Arc::clone(&now);
-        let renderer = with_test_clock(
-            Mermaid::scripted(move |source, _, _| {
-                assert_eq!(source.trim(), "late");
-                render_time.store(31, Ordering::Relaxed);
-                Ok(rgba(1, 1))
-            }),
-            now,
+    fn history_keeps_completed_rows_and_restarts_only_the_interrupted_tail() {
+        let (release, wait) = gate();
+        let (enter, entered) = mpsc::sync_channel(1);
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let tail_calls = Arc::new(AtomicUsize::new(0));
+        let first = Arc::clone(&first_calls);
+        let tail = Arc::clone(&tail_calls);
+        let renderer = Mermaid::scripted(move |source, _| {
+            if source.contains("tail") {
+                if tail.fetch_add(1, Ordering::Relaxed) == 0 {
+                    enter.send(()).unwrap();
+                    wait();
+                }
+                Ok(text_diagram(&["TAIL"], 4))
+            } else {
+                first.fetch_add(1, Ordering::Relaxed);
+                Ok(diagram())
+            }
+        });
+        let mut state = fixture(
+            renderer,
+            ImageMode::Text,
+            &format!("{CODE}\n```mermaid\ntail\n```"),
         );
-        let session = RefCell::new(session(&path, renderer));
-        {
-            let mut current = session.borrow_mut();
-            start(&mut current, shot(40));
-            until(|| current.mermaid_jobs.finished_with_receiver());
-            assert!(current.display().document.images.is_empty());
+        let id = state.app.document_id();
+        drop(state.prepare_markdown_frame(6));
+        if let Some(updates) = state.mermaid_jobs.poll() {
+            state.receive_mermaid(updates);
         }
-        session.open_file(BODY_VIEW, &other).unwrap();
-        let mut current = session.borrow_mut();
-        current.apply(Action::JumpBack, &[], "");
-        assert!(current.app.markdown_resources().pending_diagrams.is_empty());
-        let restored = current.display();
-        assert!(restored.document.images.is_empty() && !restored.has_pending_mermaid());
-        assert!(restored.document.search_text().contains("tail"));
-    }
-
-    fn with_test_clock(renderer: Mermaid, millis: Arc<AtomicU64>) -> Mermaid {
-        let origin = Instant::now();
-        renderer.with_clock(
-            Limits {
-                per_diagram: Duration::from_millis(10),
-                per_document: Duration::from_millis(30),
-            },
-            move || origin + Duration::from_millis(millis.load(Ordering::Relaxed)),
-        )
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Departure archives the queued result even though it has not reached a frame.
+        state.app.open_document(document_from_markdown(
+            Path::new("other.md"),
+            "Other".into(),
+        ));
+        state.archive_markdown(id);
+        let display = state.display();
+        state.apply(
+            Action::JumpBack,
+            &Layout::at_width(&display.document, 6),
+            display.document.search_text(),
+        );
+        assert_eq!(
+            state.prepare_markdown_frame(6).document.text_diagrams.len(),
+            1
+        );
+        release.send(()).unwrap();
+        settle(&mut state, 6);
+        assert_eq!(state.display().document.text_diagrams.len(), 2);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(tail_calls.load(Ordering::Relaxed), 2);
     }
 }

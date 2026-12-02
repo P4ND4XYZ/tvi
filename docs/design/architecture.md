@@ -22,10 +22,10 @@ UIにはratatui、端末制御にはcrossterm、Markdown描画にはtui-markdown
 | `images` | ローカル画像の読み込み、画像サイズ制限と文書ごとの出力画像予算の管理 |
 | `session` | アプリの状態、端末、UI、Luaを組み合わせる。本文表示を準備してデコード済み画像を管理し、イベントループで入力や再読み込みを処理 |
 | `session::watch` | Markdownのファイル変更通知、再読み込みの予約と失敗時の再試行 |
-| `session::mermaid` | Mermaidの非同期変換と再ラスタを管理し、現在の文書と確認済み寸法に対応する結果だけを反映 |
+| `session::mermaid` | Mermaidの非同期変換を管理し、現在の文書と本文幅に対応する結果だけを表示 |
 | `session::pdf` | PDFを開く操作・ページ送り・検索・ズームの非同期要求を管理し、現在の表示に対応する結果だけを反映 |
 | `pdf` | Windows.Data.Pdfで要求された1ページをメモリ上のPNGに描画し、別経路で検索用のテキストを抽出 |
-| `mermaid` | MermanによるSVG生成、resvgによるRGBA化、永続SVGキャッシュ。本文の描画や通知には依存しない |
+| `mermaid` | Mermanによる自然幅のUnicodeテキスト図への変換。本文の描画や通知には依存しない |
 | `markdown` | Markdown描画のインターフェースと、参照情報・描画結果の型を定義 |
 | `markdown::tui_markdown` | tui-markdownを呼び出すadapter |
 | `lua` | 設定の読み込み、公開APIとコールバックの実行。[Lua連携の設計](lua-integration.md)を参照 |
@@ -76,7 +76,7 @@ Markdownライブラリに依存しないように`MarkdownRenderer`をインタ
 
 tui-markdownのAPIを直接使うのは`markdown::tui_markdown`だけです。
 
-[Mermaid表示](mermaid.md)では、adapterが変換済みの画像を元のコードブロックの位置に配置します。
+[Mermaid表示](mermaid.md)では、adapterが変換済みの表示専用行を元のコードブロックの位置に配置します。
 
 ## PDF adapter
 

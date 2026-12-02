@@ -46,10 +46,8 @@ struct Session {
     image_mode: ImageMode,
     renderer: Option<crate::mermaid::Mermaid>,
     mermaid_jobs: mermaid::Jobs,
-    mermaid_target: Option<mermaid::Target>,
-    mermaid_revision: u64,
     mermaid_received: Option<mermaid::Updates>,
-    prepared: Option<(u64, Rc<mermaid::PreparedDisplay>)>,
+    prepared: Option<(mermaid::Target, Rc<mermaid::PreparedDisplay>)>,
     reload_positions: Option<u64>,
     source_scroll: Option<(u64, usize)>,
     drawn_cursor: Option<DrawnCursor>,
@@ -98,8 +96,6 @@ impl Session {
             image_mode,
             renderer,
             mermaid_jobs: mermaid::Jobs::default(),
-            mermaid_target: None,
-            mermaid_revision: 0,
             mermaid_received: None,
             prepared: None,
             reload_positions: None,
@@ -158,7 +154,6 @@ impl Session {
 
     fn clear_markdown(&mut self) {
         self.mermaid_jobs.cancel();
-        self.mermaid_target = None;
         self.mermaid_received = None;
         self.prepared = None;
     }
@@ -166,7 +161,7 @@ impl Session {
     fn archive_markdown(&mut self, id: u64) {
         let received = self.mermaid_received.take();
         let completed = self.mermaid_jobs.cancel_for_history();
-        let target = self.mermaid_target.take();
+        let target = self.prepared.take().map(|(target, _)| target);
         if let Some(resources) = Document::departing_markdown_resources(&mut self.app, id) {
             // Received events precede any handoffs still waiting in the worker's queue.
             mermaid::archive_completed(
@@ -177,51 +172,14 @@ impl Session {
                     .filter(|updates| Some(updates.target) == target),
             );
         }
-        self.prepared = None;
-    }
-
-    fn sync_mermaid_viewport(&mut self, viewport: Option<mermaid::Viewport>) {
-        let epoch = self.app.display_epoch();
-        if self
-            .mermaid_target
-            .map(|target| (target.epoch, target.viewport))
-            == viewport.map(|viewport| (epoch, viewport))
-        {
-            return;
-        }
-        self.mermaid_jobs.cancel();
-        self.mermaid_target = None;
-        self.mermaid_received = None;
-        if let Some(viewport) = viewport
-            && let Some((id, prepared)) = &self.prepared
-            && *id == self.app.document_id()
-            && prepared.watches_mermaid_viewport()
-            && let Some(renderer) = &self.renderer
-        {
-            self.mermaid_revision += 1;
-            let target = mermaid::Target {
-                epoch,
-                revision: self.mermaid_revision,
-                viewport,
-            };
-            mermaid::queue(
-                &mut self.app,
-                prepared,
-                renderer,
-                &mut self.mermaid_jobs,
-                target,
-            );
-            self.mermaid_target = Some(target);
-        }
     }
 
     fn receive_mermaid(&mut self, updates: mermaid::Updates) {
-        if Some(updates.target) == self.mermaid_target
-            && updates.target.epoch == self.app.display_epoch()
+        if updates.target == mermaid::Target::new(&self.app)
             && self
                 .prepared
                 .as_ref()
-                .is_some_and(|(id, _)| *id == self.app.document_id())
+                .is_some_and(|(target, _)| *target == updates.target)
         {
             // Polling hands off at most once before building the next frame.
             debug_assert!(self.mermaid_received.is_none());
@@ -229,46 +187,21 @@ impl Session {
         }
     }
 
-    fn publish_mermaid_for_frame(&mut self, viewport: Option<mermaid::Viewport>) {
-        let Some(updates) = self.mermaid_received.take() else {
-            return;
-        };
-        if Some(updates.target) != self.mermaid_target
-            || updates.target.epoch != self.app.display_epoch()
-        {
-            return;
+    fn prepare_markdown_frame(&mut self, columns: u16) -> Rc<mermaid::PreparedDisplay> {
+        drop(self.display());
+        let (_, prepared) = self.prepared.as_mut().expect("Markdown display prepared");
+        let display = Rc::get_mut(prepared).expect("previous frame released its Markdown layout");
+        if let Some(updates) = self.mermaid_received.take() {
+            mermaid::publish(&mut self.app, display, updates);
         }
-        if Some(updates.target.viewport) != viewport {
-            // No slots, budget, positions or completed IDs have changed yet.
-            // The next confirmed viewport can requeue all unpresented diagrams.
-            self.sync_mermaid_viewport(None);
-        } else if let Some((id, prepared)) = &mut self.prepared
-            && *id == self.app.document_id()
-            && let Some(prepared) = Rc::get_mut(prepared)
-        {
-            mermaid::publish(&mut self.app, prepared, updates);
-        }
-    }
-
-    fn prepare_markdown_frame(
-        &mut self,
-        area: Size,
-        mode: ImageMode,
-        cell_size: CellSizeStatus,
-    ) -> Rc<mermaid::PreparedDisplay> {
-        let viewport = if cell_size == CellSizeStatus::Ready {
-            mermaid::Viewport::new(area.width, mode)
-        } else {
-            None
-        };
-        self.publish_mermaid_for_frame(viewport);
-        self.display()
+        mermaid::project(&mut self.app, display, columns);
+        Rc::clone(prepared)
     }
 
     fn display(&mut self) -> Rc<mermaid::PreparedDisplay> {
-        let id = self.app.document_id();
+        let target = mermaid::Target::new(&self.app);
         if let Some((current, prepared)) = &self.prepared
-            && *current == id
+            && *current == target
         {
             return Rc::clone(prepared);
         }
@@ -276,12 +209,13 @@ impl Session {
         let prepared = Rc::new(mermaid::prepare(
             &mut self.app,
             self.image_mode,
-            self.renderer.is_some(),
+            self.renderer.as_ref(),
+            &mut self.mermaid_jobs,
         ));
-        if self.reload_positions.take() == Some(id) {
+        if self.reload_positions.take() == Some(self.app.document_id()) {
             Document::refresh_reloaded_positions(&mut self.app, prepared.document.search_text());
         }
-        self.prepared = Some((id, Rc::clone(&prepared)));
+        self.prepared = Some((target, Rc::clone(&prepared)));
         prepared
     }
 
@@ -740,11 +674,7 @@ fn run_app(
 ) -> io::Result<()> {
     let mode = terminal_input.image_mode();
     let size = terminal::check(screen.size(), "size", Some(mode), "exit")?;
-    let mut initial = Session::with_app(
-        app,
-        mode,
-        (mode != ImageMode::Text).then(crate::mermaid::Mermaid::default),
-    );
+    let mut initial = Session::with_app(app, mode, Some(crate::mermaid::Mermaid::default()));
     initial.pdf = jobs;
     initial.pdf_geometry = pdf::geometry(size.width, mode);
     initial.pdf_normal_height = pdf::normal_body_height(size);
@@ -796,30 +726,13 @@ fn run_document(
     )?;
     let mut image_mode = terminal_input.image_mode();
     let mut width = size.width;
-    let (document_id, epoch, markdown, wants_mermaid) = {
-        let mut state = session.borrow_mut();
-        let markdown = state.app.document().as_pdf().is_none();
-        let wants_mermaid = markdown && state.display().watches_mermaid_viewport();
+    let (document_id, epoch, markdown) = {
+        let state = session.borrow();
         (
             state.app.document_id(),
             state.app.display_epoch(),
-            markdown,
-            wants_mermaid,
+            state.app.document().as_pdf().is_none(),
         )
-    };
-    if wants_mermaid {
-        observe_terminal_size(terminal_input, previous_size, size);
-    }
-    let viewport = wants_mermaid
-        .then(|| confirmed_mermaid_viewport(terminal_input, width))
-        .flatten();
-    session.borrow_mut().sync_mermaid_viewport(viewport);
-    let mut viewport_changed = false;
-    let mut mermaid_stale = |input: &mut terminal::Input, columns| {
-        // Once the request lost its confirmed geometry, do not accept its handoff
-        // even if the terminal reports the same dimensions again immediately.
-        viewport_changed |= wants_mermaid && confirmed_mermaid_viewport(input, columns) != viewport;
-        viewport_changed
     };
     // Keep the rendered document alive for layout/input, but don't borrow it
     // until the actual frame (possibly autoresized) has checked the handoff.
@@ -839,7 +752,7 @@ fn run_document(
         }
         let size = terminal::check(screen.size(), "size", Some(image_mode), "exit")?;
         observe_terminal_size(terminal_input, previous_size, size);
-        if mermaid_stale(terminal_input, size.width) {
+        if prepared.get().is_some() && size.width != width {
             return Ok(());
         }
         let mode = terminal_input.image_mode();
@@ -849,15 +762,15 @@ fn run_document(
             let area = frame.area();
             drawn_size = area.as_size();
             let mut session = session.borrow_mut();
+            // Autoresize can invalidate a projection between the poll and draw.
+            // Rebuild on the next pass before drawing any over-wide diagram.
+            if prepared.get().is_some() && area.width != width {
+                return;
+            }
             let md = markdown.then(|| {
                 prepared.get_or_init(|| {
-                    let cells = if session.mermaid_received.is_some() {
-                        observe_terminal_size(terminal_input, previous_size, drawn_size);
-                        terminal_input.confirmed_cell_size()
-                    } else {
-                        CellSizeStatus::Ready
-                    };
-                    session.prepare_markdown_frame(drawn_size, mode, cells)
+                    let columns = ui::body_area(area, session.app.mode()).width;
+                    session.prepare_markdown_frame(columns)
                 })
             });
             if width != area.width || image_mode != mode || (markdown_layout.is_none() && markdown)
@@ -896,9 +809,7 @@ fn run_document(
         })?;
         // The frame may autoresize after the size read at the top of the loop.
         observe_terminal_size(terminal_input, previous_size, drawn_size);
-        if mermaid_stale(terminal_input, drawn_size.width)
-            || (viewport.is_some() && session.borrow().mermaid_target.is_none())
-        {
+        if prepared.get().is_some() && drawn_size.width != width {
             return Ok(());
         }
         let layout = markdown_layout
@@ -932,17 +843,17 @@ fn run_document(
                 drawn_size,
                 image_mode,
             )?;
-            let stale_mermaid = mermaid_stale(terminal_input, previous_size.width);
-            if resized || stale_mermaid {
+            if resized {
                 if let Some(key) = key {
                     keys.replay.push_front(key);
                 }
-                if stale_mermaid {
+                if prepared.get().is_some() && previous_size.width != width {
                     return Ok(());
                 }
                 break;
             }
             let before = session.borrow().body_uninterrupted();
+            let selection = session.borrow().app.visual_source();
             let redraw = keys.dispatch(key, session, runtime, layout, search_text);
             if terminal_input.exit_requested() || session.borrow().app.should_quit() {
                 return Ok(());
@@ -962,7 +873,7 @@ fn run_document(
                 drawn_size,
                 image_mode,
             )?;
-            if mermaid_stale(terminal_input, previous_size.width) {
+            if prepared.get().is_some() && previous_size.width != width {
                 return Ok(());
             }
             let pdf_redraw = !resized && {
@@ -977,11 +888,16 @@ fn run_document(
             if departed(&session.borrow()) {
                 return Ok(());
             }
-            if !resized && viewport.is_some() {
+            if !resized {
                 updates = session.borrow_mut().mermaid_jobs.poll();
                 if updates.is_some() {
                     return Ok(());
                 }
+            }
+            if prepared.get().is_some_and(|md| md.deferred)
+                && selection != session.borrow().app.visual_source()
+            {
+                return Ok(());
             }
             if redraw
                 || reload_redraw
@@ -1009,34 +925,16 @@ fn run_document(
     ));
     drop(markdown_layout);
     drop(prepared);
-    // Cleanup/output can also span a resize. Do not retain handoffs from a
-    // snapshot that is already obsolete. Publication still waits for a frame.
-    let result = if updates.is_some() && result.is_ok() && !terminal_input.exit_requested() {
-        terminal::check(screen.size(), "size", Some(image_mode), "exit").map(|size| {
-            observe_terminal_size(terminal_input, previous_size, size);
-            mermaid_stale(terminal_input, size.width);
-        })
-    } else {
-        result
-    };
+    // Completion is natural-width data, so a resize during cleanup does not
+    // obsolete it. The next frame still decides whether it fits.
     let mut state = session.borrow_mut();
     if terminal_input.exit_requested() || result.is_err() || departed(&state) {
         state.pdf.depart(document_id);
         state.clear_markdown();
-    } else if viewport_changed {
-        state.sync_mermaid_viewport(None);
     } else if let Some(updates) = updates {
         state.receive_mermaid(updates);
     }
     result
-}
-
-fn confirmed_mermaid_viewport(
-    input: &mut terminal::Input,
-    width: u16,
-) -> Option<mermaid::Viewport> {
-    let viewport = mermaid::Viewport::new(width, input.image_mode())?;
-    (input.confirmed_cell_size() == CellSizeStatus::Ready).then_some(viewport)
 }
 
 fn observe_terminal_size(input: &mut terminal::Input, previous_size: &mut Size, size: Size) {
@@ -2123,7 +2021,7 @@ mod tests {
     }
 
     #[test]
-    fn follow_centers_different_rows_of_a_mermaid_image() -> Result<(), Box<dyn Error>> {
+    fn follow_centers_different_rows_of_a_mermaid_text_diagram() -> Result<(), Box<dyn Error>> {
         use ratatui::{Terminal, backend::TestBackend};
 
         let scratch = Scratch::new()?;
@@ -2136,22 +2034,14 @@ mod tests {
         let closing = opening + 3;
         let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
         let (runtime, send) = start_follow(&scratch, &source, &session)?;
-        let document = TuiMarkdown.render_with_diagrams(
+        let rows = ["┌─┐", "│A│", "│ │", "│↓│", "│ │", "│B│", "└─┘"].map(str::to_owned);
+        let document = TuiMarkdown.render_with_text_diagrams(
             &markup,
             30,
             &TuiMarkdown.resources(&markup),
-            &[(0, Some(0))],
+            &std::collections::BTreeMap::from([(0, rows.as_slice())]),
         );
-        let images = [Some(image::DynamicImage::new_rgb8(10, 140))];
-        let layout = Layout::with_images(
-            &document,
-            30,
-            &images,
-            ImageMode::Kitty {
-                cell_width: 10,
-                cell_height: 20,
-            },
-        );
+        let layout = Layout::at_width(&document, 30);
         let mut terminal = Terminal::new(TestBackend::new(30, 10))?;
         let mut draw = || {
             terminal

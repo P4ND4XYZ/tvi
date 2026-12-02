@@ -1,4 +1,7 @@
-use std::ops::{Range, RangeInclusive};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::{Range, RangeInclusive},
+};
 
 use ratatui::text::Text;
 
@@ -36,12 +39,16 @@ pub struct MarkdownResources {
     pub links: Vec<MarkdownLink>,
     pub images: Vec<ImageReference>,
     pub image_count: usize,
-    // None: newly opened. Some: these previously displayed blocks may be restored from cache.
-    pub(crate) successful_diagrams: Option<Vec<usize>>,
-    // Completed before departure, but still shown as code at departure.
-    pub(crate) unshown_diagrams: Vec<usize>,
-    // Still awaiting a result when the viewer left this history entry.
-    pub(crate) pending_diagrams: Vec<usize>,
+    // None: not prepared. On return from history only unfinished diagrams restart.
+    pub(crate) pending_diagrams: Option<BTreeSet<usize>>,
+    pub(crate) ready_diagrams: BTreeMap<usize, ReadyDiagram>,
+    // The projection associated with the saved search offsets and viewport anchor.
+    pub(crate) shown_diagrams: BTreeSet<usize>,
+}
+
+pub(crate) struct ReadyDiagram {
+    pub(crate) rows: Vec<String>,
+    pub(crate) width: usize,
 }
 
 /// すべての画像開始イベントを数えた文書内通番。
@@ -68,10 +75,11 @@ pub struct RenderedMarkdown {
     line_ranges: Vec<Range<usize>>,
     pub images: Vec<ImageLine>,
     pub(crate) tables: Vec<Table>,
-    pub(crate) expanded_diagrams: Vec<Range<usize>>,
+    pub(crate) text_diagrams: Vec<TextDiagramLine>,
+    pub(crate) diagram_ranges: BTreeMap<usize, Range<usize>>,
     pub(crate) source_positions: Vec<Option<SourcePosition>>,
     pub(crate) source_map: SourceMap,
-    // In source order, one entry per diagram image marker.
+    // In source order, one entry per diagram marker.
     pub(crate) diagram_sources: Vec<DiagramSource>,
     #[cfg(test)]
     width: u16,
@@ -86,6 +94,12 @@ pub(crate) struct SourcePosition {
 pub(crate) struct DiagramSource {
     pub source_lines: RangeInclusive<usize>,
     pub logical_line: usize,
+}
+
+/// Browsing-only display rows stored separately from logical/search text.
+pub(crate) struct TextDiagramLine {
+    pub(crate) line: usize,
+    pub(crate) rows: Vec<String>,
 }
 
 impl RenderedMarkdown {
@@ -110,7 +124,8 @@ impl RenderedMarkdown {
             line_ranges,
             images: Vec::new(),
             tables: Vec::new(),
-            expanded_diagrams: Vec::new(),
+            text_diagrams: Vec::new(),
+            diagram_ranges: BTreeMap::new(),
             source_positions: Vec::new(),
             source_map: SourceMap::default(),
             diagram_sources: Vec::new(),
