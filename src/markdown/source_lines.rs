@@ -28,6 +28,19 @@ pub(super) fn collect(
     let mut diagram_sources = Vec::new();
     let mut display = Display::new(text);
     let mut map = SourceMap::new(text.lines.len());
+    // Empty paragraphs/code rows inside a quote still carry renderer prefixes.
+    map.quote_spacers = text
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            (line.style.add_modifier.contains(QUOTE)
+                && line.spans.iter().all(|span| {
+                    span.content.is_empty() || matches!(&span.content, Cow::Borrowed(">" | " "))
+                }))
+            .then_some(row)
+        })
+        .collect();
     let mut events = parser(source).into_offset_iter();
     let mut links = Vec::new();
     let mut images = Vec::new();
@@ -59,6 +72,7 @@ pub(super) fn collect(
             Event::Start(Tag::TableHead | Tag::TableRow) => {
                 if let Some((rows, cells, _)) = table.as_mut() {
                     if let Some(row) = rows.next() {
+                        map.table_source_lines.insert(row, first);
                         anchor(&mut positions, first, Some((row, 0)));
                         *cells = Some(display.line_starts[row]..display.line_starts[row + 1]);
                     } else {
@@ -191,6 +205,15 @@ pub(super) fn collect(
             Event::End(TagEnd::Link) => {
                 if let Some((destination, link_type)) = links.pop() {
                     let (prefix, position) = display.link_destination(&destination);
+                    if let (Some((row, start)), Some((dest_row, dest))) = (prefix, position)
+                        && row == dest_row
+                    {
+                        map.link_suffix(
+                            row,
+                            start..dest + normalized_len(&destination) + 1,
+                            range.clone(),
+                        );
+                    }
                     if link_type == LinkType::Inline
                         && let Some(at) = position
                     {
@@ -219,6 +242,12 @@ pub(super) fn collect(
                     && !destination.is_empty()
                 {
                     let at = display.find_content(&destination, source);
+                    if let Some((row, byte)) = at {
+                        map.image_paths
+                            .entry(row)
+                            .or_default()
+                            .push(byte..byte + normalized_len(&destination));
+                    }
                     if link_type == LinkType::Inline
                         && let Some(at) = at
                     {

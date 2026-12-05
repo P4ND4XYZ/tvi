@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use pulldown_cmark::{CowStr, Event};
 
@@ -32,6 +32,13 @@ struct Run {
     literal: bool,
 }
 
+/// Appended " (destination)" has visible delimiters but no cursor cells on
+/// those delimiters. Keep this separate from cursor/source runs.
+struct LinkSuffix {
+    bytes: Range<usize>,
+    source: Range<usize>,
+}
+
 /// This map is separate from search/viewport offsets: generated spans can be
 /// searchable and have a viewport anchor without denoting any source characters.
 #[derive(Default)]
@@ -40,9 +47,36 @@ pub(crate) struct SourceMap {
     // (end in parser input, cumulative bytes added by sanitizing the input).
     replacements: Vec<(usize, usize)>,
     starts: Vec<usize>,
+    pub(crate) quote_spacers: Vec<usize>,
+    pub(crate) table_source_lines: BTreeMap<usize, usize>,
+    // Displayed fallback for an image with no description, not caption text.
+    pub(crate) image_paths: BTreeMap<usize, Vec<Range<usize>>>,
+    suffixes: BTreeMap<usize, Vec<LinkSuffix>>,
 }
 
 impl SourceMap {
+    pub(super) fn link_suffix(&mut self, row: usize, bytes: Range<usize>, source: Range<usize>) {
+        self.suffixes
+            .entry(row)
+            .or_default()
+            .push(LinkSuffix { bytes, source });
+    }
+
+    pub(crate) fn link_suffixes(
+        &self,
+        row: usize,
+    ) -> impl Iterator<Item = (&Range<usize>, SourceSpan)> {
+        self.suffixes.get(&row).into_iter().flatten().map(|link| {
+            (
+                &link.bytes,
+                SourceSpan {
+                    start: self.original(link.source.start),
+                    end: self.original(link.source.end),
+                },
+            )
+        })
+    }
+
     pub(super) fn new(lines: usize) -> Self {
         Self {
             lines: (0..lines).map(|_| Vec::new()).collect(),

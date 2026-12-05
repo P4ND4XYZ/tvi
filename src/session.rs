@@ -30,6 +30,7 @@ use crate::{
 #[cfg(test)]
 use crate::images;
 
+mod clipboard;
 mod mermaid;
 mod pdf;
 mod watch;
@@ -38,6 +39,8 @@ const BODY_VIEW: u64 = 1;
 
 struct Session {
     app: App,
+    clipboard: Box<dyn clipboard::ClipboardWriter>,
+    copy_error: Option<String>,
     floats: Floats,
     image_mode: ImageMode,
     renderer: Option<crate::mermaid::Mermaid>,
@@ -90,6 +93,8 @@ impl Session {
     ) -> Self {
         Self {
             app,
+            clipboard: Box::new(clipboard::SystemClipboard::default()),
+            copy_error: None,
             floats: Floats::default(),
             image_mode,
             renderer,
@@ -108,6 +113,12 @@ impl Session {
     }
 
     fn apply(&mut self, action: Action, rows: &impl ViewRows, text: &str) {
+        if action == Action::CopyVisual {
+            if self.app.mode() == Mode::Visual && !self.app.help_open() {
+                self.copy_visual(rows);
+            }
+            return;
+        }
         if self.app.document().as_pdf().is_some() && !self.app.help_open() {
             match (self.app.mode(), action) {
                 (Mode::Search(direction), Action::Submit) => {
@@ -149,6 +160,35 @@ impl Session {
         self.app.apply(action, rows, text);
         if self.app.display_epoch() != epoch {
             self.clear_markdown();
+        }
+    }
+
+    fn copy_visual(&mut self, rows: &impl ViewRows) {
+        let Some(markdown) = self.app.document().markdown() else {
+            return;
+        };
+        let linewise = self.app.visual_line();
+        let text = self.app.visual_source().map_or_else(String::new, |span| {
+            let trailing_newline =
+                linewise && markdown.text().as_bytes()[..span.end].ends_with(b"\n");
+            rows.visual_copy_text(span, linewise, trailing_newline)
+        });
+        let result = if text.is_empty() {
+            Err("コピーできる本文がありません".into())
+        } else {
+            self.clipboard.write_text(&text)
+        };
+        match result {
+            Ok(()) => {
+                if let Some(error) = self.copy_error.take() {
+                    self.app.clear_notice_if(&error);
+                }
+                self.app.leave_visual();
+            }
+            Err(reason) => {
+                self.copy_error = Some(reason.clone());
+                self.app.set_notice(reason);
+            }
         }
     }
 
@@ -1248,6 +1288,7 @@ mod tests {
     };
 
     mod process_fixture;
+    mod visual_copy;
 
     struct Scratch(PathBuf);
 

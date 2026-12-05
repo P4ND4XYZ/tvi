@@ -119,6 +119,9 @@ const MARKDOWN_ROW_EDGE_BINDINGS: &[(&[Chord], Action)] = &[
     (&[Chord::plain(Char('$'))], Action::Move(Motion::RowEnd)),
 ];
 
+const MARKDOWN_VISUAL_BINDINGS: &[(&[Chord], Action)] =
+    &[(&[Chord::plain(Char('y'))], Action::CopyVisual)];
+
 const VISUAL_BINDINGS: &[(&[Chord], Action)] = &[
     (
         &[Chord::plain(Char('h'))],
@@ -286,6 +289,7 @@ impl Keymap {
         let mut matched = KeyMatch::default();
         if matches!(mode, KeymapMode::Normal | KeymapMode::Visual) {
             let (builtins, additions) = match mode {
+                KeymapMode::Visual if markdown => (VISUAL_BINDINGS, MARKDOWN_VISUAL_BINDINGS),
                 KeymapMode::Visual => (VISUAL_BINDINGS, &[][..]),
                 _ if markdown => (NORMAL_BINDINGS, MARKDOWN_BINDINGS),
                 _ => (NORMAL_BINDINGS, &[][..]),
@@ -764,6 +768,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn copy_is_only_bound_in_markdown_visual_mode() {
+        let map = Keymap::default();
+        let key = KeyEvent::new(Char('y'), KeyModifiers::NONE);
+        for (mode, markdown, expected) in [
+            (Mode::Visual, true, Some(Action::CopyVisual)),
+            (Mode::Visual, false, None),
+            (Mode::Normal, true, None),
+            (Mode::Normal, false, None),
+            (Mode::Command, true, Some(Action::Insert('y'))),
+            (
+                Mode::Search(Direction::Forward),
+                true,
+                Some(Action::Insert('y')),
+            ),
+        ] {
+            assert_eq!(
+                Input::default()
+                    .dispatch_body(key, mode, false, markdown, &map)
+                    .map(|d| d.action),
+                expected.map(InputAction::Builtin),
+                "{mode:?}, markdown={markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn visual_y_defers_to_lua_sequences_and_exact_overrides() -> Result<(), String> {
+        let mut map = Keymap::default();
+        map.register(KeymapMode::Visual, "yy", 1, None)?;
+        let mut input = Input::default();
+        let y = KeyEvent::new(Char('y'), KeyModifiers::NONE);
+        let start = Instant::now();
+        let press =
+            |input: &mut Input, map: &Keymap| input.dispatch_at(y, Mode::Visual, false, map, start);
+        assert_eq!(press(&mut input, &map), None);
+        assert_eq!(
+            press(&mut input, &map).map(|d| d.action),
+            Some(InputAction::VisualLua(1)),
+        );
+        assert_eq!(press(&mut input, &map), None);
+        assert_eq!(
+            input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
+            Some(InputAction::Builtin(Action::CopyVisual)),
+        );
+
+        map.register(KeymapMode::Visual, "y", 2, None)?;
+        assert_eq!(press(&mut input, &map), None);
+        assert_eq!(
+            input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
+            Some(InputAction::VisualLua(2)),
+        );
+        Ok(())
     }
 
     #[test]

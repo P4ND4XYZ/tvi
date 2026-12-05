@@ -1,3 +1,4 @@
+mod copy;
 mod cursor;
 pub(crate) mod pdf_marks;
 mod pdf_zoom;
@@ -17,7 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::images::PlacedImage;
 use crate::{
     app::{CursorCell, CursorGrid, ViewAnchor, ViewRows},
-    markdown::{DiagramSource, RenderedMarkdown, SourceMap, SourcePosition},
+    markdown::{DiagramSource, RenderedMarkdown, SourcePosition},
     terminal::ImageMode,
 };
 
@@ -55,7 +56,7 @@ pub struct Layout<'a> {
     search_len: usize,
     reflowed: Vec<(Range<usize>, Range<usize>)>,
     source_positions: &'a [Option<SourcePosition>],
-    source_map: Option<&'a SourceMap>,
+    document: Option<&'a RenderedMarkdown>,
     cursor: Option<CursorGrid>,
     diagram_sources: &'a [DiagramSource],
     logical_rows: Vec<usize>,
@@ -84,7 +85,7 @@ impl Layout<'static> {
             search_len: 0,
             reflowed: Vec::new(),
             source_positions: &[],
-            source_map: None,
+            document: None,
             cursor: None,
             diagram_sources: &[],
             logical_rows: Vec::new(),
@@ -182,7 +183,7 @@ impl<'a> Layout<'a> {
             search_len: document.search_text().len(),
             reflowed: Vec::new(),
             source_positions: &document.source_positions,
-            source_map: Some(&document.source_map),
+            document: Some(document),
             cursor: None,
             diagram_sources: &document.diagram_sources,
             logical_rows: Vec::with_capacity(original.lines.len() + 1),
@@ -262,7 +263,7 @@ impl<'a> Layout<'a> {
     }
 
     pub(crate) fn cursor_for_source_line(&self, line: usize) -> Option<CursorCell> {
-        let bytes = self.source_map?.line(line)?;
+        let bytes = self.document?.source_map.line(line)?;
         self.cursor.as_ref()?.on_source_line(bytes.start, bytes.end)
     }
 
@@ -542,6 +543,15 @@ impl<'a> Layout<'a> {
 }
 
 impl ViewRows for Layout<'_> {
+    fn visual_copy_text(
+        &self,
+        selection: crate::markdown::SourceSpan,
+        linewise: bool,
+        trailing_newline: bool,
+    ) -> String {
+        Layout::visual_copy_text(self, selection, linewise, trailing_newline)
+    }
+
     fn cursor_grid(&self) -> Option<&CursorGrid> {
         self.cursor.as_ref()
     }

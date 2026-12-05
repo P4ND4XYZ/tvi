@@ -270,7 +270,7 @@ fn highlight(
 const HELP: &str = "Help (Esc to close)\n\
     Markdown: h/j/k/l or arrows  Move cursor\n\
     ^/$  First nonblank/last character of the displayed row\n\
-    v/V  Select characters/source lines   Esc  Leave selection\n\
+    v/V  Select characters/source lines   y  Copy selection   Esc  Leave selection\n\
     PDF: j/↓ k/↑  Scroll line down/up\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\

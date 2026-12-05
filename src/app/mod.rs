@@ -53,6 +53,7 @@ pub enum Action {
     Move(Motion),
     StartVisual,
     StartVisualLine,
+    CopyVisual,
     StartCommand,
     StartSearch(Direction),
     Insert(char),
@@ -108,6 +109,16 @@ pub trait ViewRows {
 
     fn cursor_grid(&self) -> Option<&CursorGrid> {
         None
+    }
+
+    /// 選択された本文を折り返し前の順序で返す。本文がないビューでは空。
+    fn visual_copy_text(
+        &self,
+        _selection: crate::markdown::SourceSpan,
+        _linewise: bool,
+        _trailing_newline: bool,
+    ) -> String {
+        String::new()
     }
 
     fn row_at_ordered(&self, position: ViewAnchor) -> usize {
