@@ -1,11 +1,11 @@
-#[path = "support/fake_pi.rs"]
-mod fake_pi;
 #[allow(
     dead_code,
     reason = "the included runtime API is also used outside this test crate"
 )]
 #[path = "../src/process.rs"]
 mod process;
+#[path = "support/process_fixture.rs"]
+mod process_fixture;
 #[cfg(windows)]
 #[allow(
     dead_code,
@@ -51,7 +51,7 @@ fn until(mut ready: impl FnMut() -> Result<bool, Box<dyn Error>>) -> Result<(), 
 #[test]
 fn managed_pipes_are_bidirectional_and_drain_before_exit() -> Result<(), Box<dyn Error>> {
     let work = tempfile::tempdir()?;
-    let program = fake_pi::compile(work.path())?;
+    let program = process_fixture::compile(work.path())?;
     fs::write(work.path().join("cwd-marker"), "correct cwd")?;
     let child = launch(&program, work.path(), &["echo", "日本語 a \"quoted\" & |"])?;
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -129,7 +129,7 @@ fn released(cwd: &Path, name: &str) -> io::Result<bool> {
 #[test]
 fn managed_drop_stops_the_tree_even_with_a_full_stdin_pipe() -> Result<(), Box<dyn Error>> {
     let work = tempfile::tempdir()?;
-    let program = fake_pi::compile(work.path())?;
+    let program = process_fixture::compile(work.path())?;
     let child = launch(&program, work.path(), &["tree"])?;
     until(|| ready(work.path(), "descendant"))?;
     assert!(!released(work.path(), "descendant")?);
@@ -147,7 +147,7 @@ fn managed_drop_stops_the_tree_even_with_a_full_stdin_pipe() -> Result<(), Box<d
 fn managed_exit_does_not_wait_for_a_descendant_with_inherited_pipes() -> Result<(), Box<dyn Error>>
 {
     let work = tempfile::tempdir()?;
-    let program = fake_pi::compile(work.path())?;
+    let program = process_fixture::compile(work.path())?;
     let child = launch(&program, work.path(), &["tree-exit"])?;
     until(|| match child.try_event() {
         Some(Event::Exit { status, terminated }) => {
@@ -165,7 +165,7 @@ fn managed_exit_does_not_wait_for_a_descendant_with_inherited_pipes() -> Result<
 fn managed_stdin_error_is_distinct_from_exit_and_terminate_is_idempotent()
 -> Result<(), Box<dyn Error>> {
     let work = tempfile::tempdir()?;
-    let program = fake_pi::compile(work.path())?;
+    let program = process_fixture::compile(work.path())?;
     let child = launch(&program, work.path(), &["close-input"])?;
     until(|| ready(work.path(), "closed-stdin"))?;
     assert!(child.write(b"accepted by the local queue").is_ok());

@@ -1889,8 +1889,29 @@ mod tests {
         let original = state.borrow().app.document_id();
         let markdown = state.document(BODY_VIEW)?.ok_or("no Markdown document")?;
         assert_eq!(markdown.kind, DocumentKind::Markdown);
-        let (runtime, error) = Runtime::load_from(state.clone(), None);
-        assert!(error.is_none());
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            format!(
+                r#"
+                local view = tvi.ui.current_view()
+                tvi.keymap.set("normal", "<F2>", function()
+                    view:open_float({{
+                        lines = {{ "Open PDF" }},
+                        on_key = function(_, key)
+                            if key.name == "Enter" then
+                                local ok, err, pending = view:open_file([=[{}]=])
+                                assert(ok == true and err == nil and pending == true)
+                            end
+                        end,
+                    }})
+                end)
+                "#,
+                good.display()
+            ),
+        )?;
+        let (runtime, error) = Runtime::load_from(state.clone(), Some(init));
+        assert!(error.is_none(), "{error:?}");
         let float = state.open_float(BODY_VIEW, FloatOptions::default())?;
 
         logging::capture_for_test(&logs, || -> Result<(), Box<dyn std::error::Error>> {
@@ -1916,15 +1937,35 @@ mod tests {
         wait(&state, &runtime)?;
         assert_eq!(state.borrow().app.document_id(), original);
 
-        assert!(matches!(
-            state.open_file(BODY_VIEW, &good)?,
-            FileOpen::Pending
-        ));
+        let mut keys = InputQueue::default();
+        let mut press = |code| {
+            assert!(keys.dispatch(
+                Some(KeyEvent::new(code, KeyModifiers::NONE)),
+                &state,
+                &runtime,
+                &[],
+                "",
+            ));
+        };
+        press(KeyCode::F(2));
+        let float = state
+            .borrow()
+            .floats
+            .active()
+            .ok_or("test float did not open")?;
+        press(KeyCode::Enter);
         assert_eq!(state.document(BODY_VIEW)?, Some(markdown));
+        assert_eq!(state.borrow().floats.active(), Some(float));
         wait(&state, &runtime)?;
         let pdf = state.document(BODY_VIEW)?.ok_or("no PDF document")?;
         assert_eq!(pdf.kind, DocumentKind::Pdf);
         assert_ne!(pdf.epoch, markdown.epoch);
+        assert_eq!(state.borrow().app.document_path(), good);
+        assert_eq!(state.borrow().floats.active(), None);
+        // Opening another float also checks that Lua released the old handle.
+        press(KeyCode::F(2));
+        assert!(state.borrow().floats.active().is_some());
+        press(KeyCode::Esc);
         state.set_pdf_zoom(BODY_VIEW, 1.0)?;
         wait(&state, &runtime)?;
         let first = place(&mut state.borrow_mut(), 24)?;
@@ -1984,68 +2025,6 @@ mod tests {
         assert_eq!(records[1]["trigger"], "turn");
         assert_eq!(records[1]["document"], "good.pdf");
         assert_eq!(records[1]["page"], 2);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires fd or fdfind on PATH"]
-    fn bundled_ff_selects_pdf_and_only_closes_after_success()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("manual.PDF");
-        let markdown = dir.path().join("start.md");
-        fs::write(&path, crate::test_pdf::two_pages())?;
-        fs::write(&markdown, "# Original")?;
-        fs::create_dir(dir.path().join(".git"))?;
-        let state = Rc::new(RefCell::new(Session::with_images(
-            super::super::read_document(&markdown)?,
-            KITTY,
-            None,
-        )));
-        let (runtime, error) = Runtime::load_from(state.clone(), None);
-        assert!(error.is_none());
-        let mut keys = InputQueue::default();
-        let press = |keys: &mut InputQueue, code| {
-            keys.dispatch(
-                Some(KeyEvent::new(code, KeyModifiers::NONE)),
-                &state,
-                &runtime,
-                &[],
-                "",
-            );
-        };
-        press(&mut keys, KeyCode::Char('f'));
-        press(&mut keys, KeyCode::Char('f'));
-        let float = state
-            .borrow()
-            .floats
-            .active()
-            .ok_or_else(|| io::Error::other("picker not open"))?;
-        press(&mut keys, KeyCode::Enter);
-        assert_eq!(state.borrow().floats.active(), Some(float));
-        assert_eq!(state.borrow().app.document_path(), markdown);
-        assert!(
-            state.borrow().pdf.pending().is_some(),
-            "PDF was not requested"
-        );
-        wait(&state, &runtime)?;
-        assert!(
-            state.borrow().floats.active().is_none(),
-            "{:?}",
-            state.borrow().app.notice()
-        );
-        assert_eq!(
-            state.borrow().app.document_path().canonicalize()?,
-            path.canonicalize()?
-        );
-        let first = place(&mut state.borrow_mut(), 24)?;
-        assert_eq!(first.len(), 24);
-        assert_eq!(state.pdf_zoom(BODY_VIEW)?, 0.15);
-        // Run another Lua mapping to make sure cleanup also released the Lua handle.
-        press(&mut keys, KeyCode::Char('f'));
-        press(&mut keys, KeyCode::Char('f'));
-        assert!(state.borrow().floats.active().is_some());
-        press(&mut keys, KeyCode::Esc);
         Ok(())
     }
 }

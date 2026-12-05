@@ -35,8 +35,8 @@ mod pdf;
 mod watch;
 
 #[cfg(test)]
-#[path = "../tests/support/fake_pi.rs"]
-mod fake_pi;
+#[path = "../tests/support/process_fixture.rs"]
+mod process_fixture;
 
 const BODY_VIEW: u64 = 1;
 
@@ -1425,27 +1425,47 @@ mod tests {
     }
 
     #[test]
-    fn managed_pi_rpc_keeps_selection_and_input_live_while_the_process_runs()
-    -> Result<(), Box<dyn Error>> {
-        use KeyCode::{Char, Enter, Esc, Tab};
+    fn managed_stdout_preserves_search_input_and_visual_selection() -> Result<(), Box<dyn Error>> {
+        use KeyCode::{Char, Enter, Esc, F, Right, Tab};
         use ratatui::{Terminal, backend::TestBackend};
         use std::thread;
 
         let scratch = Scratch::new()?;
-        let program = fake_pi::compile(&scratch.0)?;
-        fs::create_dir(scratch.0.join("plugins"))?;
-        fs::write(
-            scratch.0.join("plugins/pi.lua"),
-            include_bytes!("../plugins/pi.lua"),
-        )?;
-        let doc = scratch.0.join("選択.md");
+        let program = process_fixture::compile(&scratch.0)?;
+        fs::write(scratch.0.join("cwd-marker"), "correct cwd")?;
+        let doc = scratch.0.join("document.md");
         fs::write(&doc, "太字x\n")?;
         let init = scratch.init(&format!(
             r#"
-            require("plugins.pi").setup {{
-                program = [=[{}]=],
+            local output = ""
+            local child = assert(tvi.process.spawn([=[{}]=], {{
                 cwd = [=[{}]=],
-            }}
+                args = {{ "echo", [=[日本語 a "quoted" & |]=] }},
+                on_stdout = function(bytes)
+                    output = output .. bytes
+                    if output == "ready\0" then
+                        tvi.ui.notify("child ready")
+                    elseif output == "ready\0ping" then
+                        tvi.ui.notify("child echoed ping")
+                    end
+                end,
+                on_exit = function(result)
+                    assert(result.code == 7 and not result.terminated)
+                    tvi.ui.notify("child exited")
+                end,
+            }}))
+            tvi.keymap.set("visual", "<F7>", function()
+                tvi.ui.current_view():open_float({{
+                    lines = {{ "Send to child" }},
+                    on_key = function(_, key)
+                        if key.name == "Enter" then
+                            assert(child:write("ping"))
+                        elseif key.name == "Tab" then
+                            child:close_stdin()
+                        end
+                    end,
+                }})
+            end)
         "#,
             program.display(),
             scratch.0.display()
@@ -1454,98 +1474,67 @@ mod tests {
         let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
         assert_eq!(diagnostic, None);
         let display = session.borrow_mut().display();
-        let layout = Layout::at_width(&display.document, 100);
-        let mut terminal = Terminal::new(TestBackend::new(100, 12))?;
+        let layout = Layout::at_width(&display.document, 30);
+        let mut terminal = Terminal::new(TestBackend::new(30, 6))?;
         terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
         let mut keys = InputQueue::default();
         let mut send = |key| {
-            keys.dispatch(
+            assert!(keys.dispatch(
                 Some(KeyEvent::new(key, KeyModifiers::NONE)),
                 &session,
                 &runtime,
                 &layout,
                 display.document.search_text(),
-            );
-            runtime.poll_processes();
+            ));
         };
-
-        let select = [Char('v'), Char('g'), Char('p')];
-        for key in select.into_iter().chain([Tab, Char('　'), Enter]) {
-            send(key);
-        }
-        assert!(session.borrow().floats.active().is_some());
-        assert_eq!(session.borrow().app.mode(), Mode::Visual);
-        assert!(!scratch.0.join("rpc.ready").exists());
-        send(Esc);
-        assert!(session.borrow().floats.active().is_none());
-        assert_eq!(session.borrow().app.mode(), Mode::Visual);
-        for key in [Char('g'), Char('p'), Char('一'), Enter] {
-            send(key);
-        }
-        assert_eq!(session.borrow().app.mode(), Mode::Normal);
-        assert!(session.borrow().floats.active().is_none());
-
-        let requests = scratch.0.join("requests.jsonl");
-        let await_requests = |count| -> Result<String, Box<dyn Error>> {
+        let await_notice = |expected: &str| -> Result<(), Box<dyn Error>> {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 runtime.poll_processes();
-                if let Ok(text) = fs::read_to_string(&requests)
-                    && text.bytes().filter(|byte| *byte == b'\n').count() == count
                 {
-                    return Ok(text);
-                }
-                if Instant::now() >= deadline {
-                    return Err("fake RPC did not receive requests by the deadline".into());
+                    let session = session.borrow();
+                    let notice = session.app.notice();
+                    if notice == Some(expected) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("expected notice {expected:?}, got {notice:?}").into());
+                    }
                 }
                 thread::sleep(Duration::from_millis(5));
             }
         };
-        for key in [Char('/'), Char('太')] {
-            send(key);
-        }
-        let first = await_requests(1)?;
+
+        send(Char('/'));
+        send(Char('太'));
+        await_notice("child ready")?;
         assert_eq!(
             session.borrow().app.mode(),
             Mode::Search(crate::app::Direction::Forward)
         );
         assert_eq!(session.borrow().app.prompt(), "太");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&first)?["message"],
-            format!("file: {}\nrange: 1:1–1:4\ndesc: 一", doc.display()),
-        );
+        send(Char('字'));
+        assert_eq!(session.borrow().app.prompt(), "太字");
         send(Esc);
-        for key in select.into_iter().chain([Char('二'), Enter]) {
-            send(key);
-        }
-        assert!(runtime.overlay().is_some());
-        assert_eq!(fs::read_to_string(&requests)?.lines().count(), 1);
-        for key in select.into_iter().chain([Char('未')]) {
-            send(key);
-        }
+
+        send(Char('v'));
+        send(Right);
         let selection = session.borrow().app.visual_source();
         assert!(selection.is_some());
-        assert!(session.borrow().floats.active().is_some());
-        fs::write(scratch.0.join("release-first"), "")?;
-        let received = await_requests(2)?;
-        let second = received.lines().nth(1).ok_or("missing second request")?;
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(second)?["message"],
-            format!("file: {}\nrange: 1:1–1:4\ndesc: 二", doc.display()),
-        );
-        assert!(runtime.overlay().is_none());
-        assert!(session.borrow().floats.active().is_some());
-        assert_eq!(session.borrow().app.visual_source(), selection);
-        send(Esc);
-        assert_eq!(session.borrow().app.visual_source(), selection);
-        send(Esc);
-        send(Char(':'));
-        send(Char('q'));
+        send(F(7));
+        let active_float = session
+            .borrow()
+            .floats
+            .active()
+            .ok_or("float did not open")?;
         send(Enter);
-        assert!(session.borrow().app.should_quit());
-        drop(runtime);
-        // The runtime owns the child even though the last request was handled.
-        std::fs::File::open(scratch.0.join("rpc.lock"))?.try_lock()?;
+        await_notice("child echoed ping")?;
+        assert_eq!(session.borrow().app.mode(), Mode::Visual);
+        assert_eq!(session.borrow().app.visual_source(), selection);
+        assert_eq!(session.borrow().floats.active(), Some(active_float));
+
+        send(Tab);
+        await_notice("child exited")?;
         Ok(())
     }
 
@@ -1554,7 +1543,7 @@ mod tests {
         use std::thread;
 
         let scratch = Scratch::new()?;
-        let program = fake_pi::compile(&scratch.0)?;
+        let program = process_fixture::compile(&scratch.0)?;
         let doc = scratch.0.join("init-error.md");
         fs::write(&doc, "initial")?;
         let ready = scratch.0.join("descendant.ready");
@@ -2414,59 +2403,6 @@ mod tests {
         assert_eq!(session.app.mode(), Mode::Normal);
         assert_eq!(session.app.document_id(), id);
         assert_eq!(session.floats.active(), None);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires fd or fdfind on PATH"]
-    fn file_picker_opens_real_fd_results_and_ctrl_o_returns() -> Result<(), Box<dyn Error>> {
-        let scratch = Scratch::new()?;
-        let root = scratch.0.join("資料 project");
-        let docs = root.join("notes with space");
-        fs::create_dir_all(&docs)?;
-        fs::create_dir(root.join(".git"))?;
-        fs::write(root.join(".fdignore"), "ignored.md\n")?;
-        fs::write(root.join("a.md"), "# A")?;
-        fs::write(root.join("ignored.md"), "# Ignore")?;
-        fs::write(root.join(".hidden.md"), "# Hidden")?;
-        fs::write(root.join("other.txt"), "# Wrong extension")?;
-        fs::write(docs.join("資料 b.md"), "# Selected")?;
-        let source = docs.join("last.md");
-        fs::write(&source, "# Source")?;
-        let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
-        let source_id = session.borrow().app.document_id();
-        let (runtime, diagnostic) = Runtime::load_from(session.clone(), None);
-        assert_eq!(diagnostic, None);
-        let mut keys = InputQueue::default();
-        let mut send = |code, modifiers| {
-            let key = KeyEvent::new(code, modifiers);
-            keys.dispatch(Some(key), &session, &runtime, &[], "")
-        };
-        let plain = KeyModifiers::NONE;
-        let ctrl = KeyModifiers::CONTROL;
-        let f = KeyCode::Char('f');
-        assert!(!send(f, plain));
-        assert!(send(f, plain));
-        assert!(
-            session.borrow().floats.active().is_some(),
-            "{:?}",
-            session.borrow().app.notice()
-        );
-        assert!(send(KeyCode::Esc, plain));
-        assert!(session.borrow().floats.active().is_none());
-        assert_eq!(session.borrow().app.document_id(), source_id);
-        assert!(!send(f, plain));
-        assert!(send(f, plain));
-        assert!(send(KeyCode::Char('n'), ctrl));
-        assert!(send(KeyCode::Char('n'), ctrl));
-        assert!(send(KeyCode::Char('n'), ctrl));
-        assert!(send(KeyCode::Char('p'), ctrl));
-        assert!(send(KeyCode::Char('n'), ctrl));
-        assert!(send(KeyCode::Enter, plain));
-        assert_eq!(session.borrow().app.name(), "資料 b.md");
-        assert!(session.borrow().floats.active().is_none());
-        assert!(send(KeyCode::Char('o'), ctrl));
-        assert_eq!(session.borrow().app.document_id(), source_id);
         Ok(())
     }
 

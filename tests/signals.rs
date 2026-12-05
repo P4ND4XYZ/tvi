@@ -4,8 +4,8 @@
     reason = "test uses a private PTY and signals only the tvi process it spawned"
 )]
 
-#[path = "support/fake_pi.rs"]
-mod fake_pi;
+#[path = "support/process_fixture.rs"]
+mod process_fixture;
 
 use std::{
     error::Error,
@@ -218,7 +218,7 @@ fn check_shutdown(work: &Path, program: &Path, signal: libc::c_int) -> Result<()
 fn unix_termination_signals_restore_the_terminal_and_stop_managed_descendants()
 -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
-    let program = fake_pi::compile(root.path())?;
+    let program = process_fixture::compile(root.path())?;
     for (name, signal) in [("hup", libc::SIGHUP), ("term", libc::SIGTERM)] {
         let work = root.path().join(name);
         fs::create_dir(&work)?;

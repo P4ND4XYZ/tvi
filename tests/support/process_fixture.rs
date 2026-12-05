@@ -11,13 +11,13 @@ pub fn compile(directory: &std::path::Path) -> std::io::Result<std::path::PathBu
     };
 
     let executable = directory.join(if cfg!(windows) {
-        "fake-pi.exe"
+        "process-fixture.exe"
     } else {
-        "fake-pi"
+        "process-fixture"
     });
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_pi.rs");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/process_fixture.rs");
     let mut child = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-        .args(["--edition=2024", "--crate-name=fake_pi"])
+        .args(["--edition=2024", "--crate-name=process_fixture"])
         .arg(source)
         .arg("-o")
         .arg(&executable)
@@ -47,8 +47,8 @@ pub fn compile(directory: &std::path::Path) -> std::io::Result<std::path::PathBu
 fn main() -> std::io::Result<()> {
     use std::{
         env,
-        fs::{self, File, OpenOptions},
-        io::{self, BufRead, Read, Write},
+        fs::{self, File},
+        io::{self, Read, Write},
         path::Path,
         process::{self, Command},
         thread,
@@ -116,58 +116,9 @@ fn main() -> std::io::Result<()> {
         out.flush()?;
         process::exit(7);
     }
-    assert_eq!(args, ["--mode", "rpc", "--no-session"]);
-    let mut out = io::stdout().lock();
-    let _lock = hold("rpc")?;
-    let mut received = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("requests.jsonl")?;
-    let mut prompts = 0;
-    for line in io::stdin().lock().lines() {
-        let line = line?;
-        let id = line
-            .split_once("\"id\":\"")
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .map(|(id, _)| id)
-            .ok_or_else(|| io::Error::other("missing request id"))?;
-        if line.contains("\"type\":\"get_state\"") {
-            writeln!(
-                out,
-                "{{\"id\":\"{id}\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"isStreaming\":false,\"isCompacting\":false}}}}"
-            )?;
-            out.flush()?;
-            continue;
-        }
-        writeln!(received, "{line}")?;
-        prompts += 1;
-        if prompts == 1 {
-            // An independent extension run settles before this prompt is accepted.
-            out.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n")?;
-            writeln!(
-                out,
-                "{{\"id\":\"{id}\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{{\"disposition\":\"started\"}}}}"
-            )?;
-            out.flush()?;
-            gate("release-first")?;
-            let record = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"text\":\"日\",\"stopReason\":\"stop\"}}\r\n";
-            let split = record
-                .find('日')
-                .ok_or_else(|| io::Error::other("missing marker"))?
-                + 1;
-            out.write_all(&record.as_bytes()[..split])?;
-            out.flush()?;
-            out.write_all(&record.as_bytes()[split..])?;
-            out.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n")?;
-        } else {
-            writeln!(
-                out,
-                "{{\"id\":\"{id}\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{{\"disposition\":\"handled\"}}}}"
-            )?;
-        }
-        out.flush()?;
-    }
-    Ok(())
+    Err(io::Error::other(format!(
+        "unknown fixture arguments: {args:?}"
+    )))
 }
 
 #[cfg(all(not(test), unix))]
