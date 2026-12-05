@@ -13,9 +13,6 @@ mod pdf;
 mod process;
 mod session;
 mod terminal;
-#[cfg(all(test, windows))]
-#[path = "../tests/support/pdf.rs"]
-mod test_pdf;
 mod ui;
 #[cfg(windows)]
 #[path = "process/windows.rs"]

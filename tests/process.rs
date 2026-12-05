@@ -4,7 +4,7 @@
 )]
 #[path = "../src/process.rs"]
 mod process;
-#[path = "support/process_fixture.rs"]
+#[path = "../src/session/tests/process_fixture.rs"]
 mod process_fixture;
 #[cfg(windows)]
 #[allow(

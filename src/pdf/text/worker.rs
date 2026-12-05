@@ -309,7 +309,7 @@ mod tests {
         // A modest, generated PDF with benign filler. Force the limit by
         // lowering the job memory cap, not by generating huge real inputs.
         const FILLER: usize = 24 * 1024 * 1024;
-        let fixture = crate::test_pdf::cid_text_page("65 [500 500]", "Identity-H", false);
+        let fixture = crate::pdf::fixtures::cid_text_page("65 [500 500]", "Identity-H", false);
         let mut doc = Document::load_mem(&fixture)?;
         let mut output = Vec::new();
         match kind {
@@ -354,7 +354,7 @@ mod tests {
         let path = dir.path().join("small.pdf");
         let small = input(
             &path,
-            &crate::test_pdf::cid_text_page("65 [500 500]", "Identity-H", false),
+            &crate::pdf::fixtures::cid_text_page("65 [500 500]", "Identity-H", false),
         )?;
         assert_eq!(
             search_with_limit(&small, 1, "ハイ", &cancelled, small_cap)
@@ -435,7 +435,7 @@ mod tests {
         })?;
         let normal = input(
             &dir.path().join("after.pdf"),
-            &crate::test_pdf::cid_text_page("65 66 500", "Identity-H", false),
+            &crate::pdf::fixtures::cid_text_page("65 66 500", "Identity-H", false),
         )?;
         assert_eq!(
             search(&normal, 1, "ハイ", &AtomicBool::new(false))

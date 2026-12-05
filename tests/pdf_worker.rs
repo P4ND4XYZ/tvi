@@ -22,7 +22,7 @@ mod job;
     dead_code,
     reason = "the shared fixtures also serve renderer and extraction tests"
 )]
-#[path = "support/pdf.rs"]
+#[path = "../src/pdf/fixtures.rs"]
 mod pdf;
 
 fn worker(dir: &Path, pdf: &Path, bounded: bool) -> io::Result<Output> {

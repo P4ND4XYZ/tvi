@@ -4,7 +4,7 @@
     reason = "test uses a private PTY and signals only the tvi process it spawned"
 )]
 
-#[path = "support/process_fixture.rs"]
+#[path = "../src/session/tests/process_fixture.rs"]
 mod process_fixture;
 
 use std::{

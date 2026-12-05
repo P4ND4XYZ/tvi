@@ -11,6 +11,8 @@ use std::collections::HashMap;
 
 use crate::images::Budget;
 
+#[cfg(all(test, windows))]
+pub(crate) mod fixtures;
 pub(crate) mod text;
 #[cfg(windows)]
 mod windows;

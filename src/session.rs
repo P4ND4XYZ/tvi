@@ -34,10 +34,6 @@ mod mermaid;
 mod pdf;
 mod watch;
 
-#[cfg(test)]
-#[path = "../tests/support/process_fixture.rs"]
-mod process_fixture;
-
 const BODY_VIEW: u64 = 1;
 
 struct Session {
@@ -1250,6 +1246,8 @@ mod tests {
         error::Error,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    mod process_fixture;
 
     struct Scratch(PathBuf);
 

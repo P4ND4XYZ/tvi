@@ -249,7 +249,7 @@ mod tests {
     fn rotated_pdf_page_uses_its_display_aspect_ratio() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("rotation.pdf");
-        fs::write(&path, crate::test_pdf::rotated_second_page())?;
+        fs::write(&path, crate::pdf::fixtures::rotated_second_page())?;
         let mut worker = Worker::default();
         let first = request(&mut worker, move |renderer| renderer.open(&path))?;
         let rotated = request(&mut worker, move |renderer| {
@@ -267,7 +267,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("資料.PDF");
-        fs::write(&path, crate::test_pdf::two_pages())?;
+        fs::write(&path, crate::pdf::fixtures::two_pages())?;
         let mut worker = Worker::default();
         let first = request(&mut worker, move |renderer| renderer.open(&path))?;
         assert_eq!(first.source.count, 2);

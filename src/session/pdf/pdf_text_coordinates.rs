@@ -1,6 +1,5 @@
 //! Windows search and coordinate integration: real input, `WinRT` raster and Kitty clipping.
 
-#[path = "kitty_clip.rs"]
 mod kitty_clip;
 
 use std::{cell::RefCell, error::Error, fs, io, ops::Range, rc::Rc, sync::mpsc};
@@ -292,7 +291,7 @@ fn clipped_labels_are_not_counted_or_painted() -> Result<(), Box<dyn Error>> {
 fn check_clipped_labels(path_clip: &str, mode: u8, count: usize) -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("labels.pdf");
-    fs::write(&path, crate::test_pdf::clipped_labels(path_clip, mode))?;
+    fs::write(&path, crate::pdf::fixtures::clipped_labels(path_clip, mode))?;
     let mut view = View::new()?;
     view.open_at_width(&path)?;
     let plain = view.sync()?;
@@ -596,7 +595,7 @@ impl View {
     fn open() -> Result<(Self, tempfile::TempDir), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("kana-probe.pdf");
-        fs::write(&path, crate::test_pdf::japanese_text_pages())?;
+        fs::write(&path, crate::pdf::fixtures::japanese_text_pages())?;
         let view = Self::new()?;
         view.open_at_width(&path)?;
         Ok((view, dir))

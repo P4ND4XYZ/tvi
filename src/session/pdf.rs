@@ -1039,7 +1039,6 @@ pub(super) fn startup(
 }
 
 #[cfg(all(test, windows))]
-#[path = "../../tests/support/pdf_text_coordinates.rs"]
 mod pdf_text_coordinates;
 
 #[cfg(all(test, windows))]
@@ -1126,7 +1125,7 @@ mod tests {
         fn open_at(geometry: Geometry) -> Result<Self, Box<dyn std::error::Error>> {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("manual.pdf");
-            fs::write(&path, crate::test_pdf::two_pages())?;
+            fs::write(&path, crate::pdf::fixtures::two_pages())?;
             let session = test_session();
             session.borrow_mut().pdf_geometry = Ok(geometry);
             let original = session.borrow().app.document_id();
@@ -1171,7 +1170,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("manual.pdf");
-        fs::write(&path, crate::test_pdf::two_pages())?;
+        fs::write(&path, crate::pdf::fixtures::two_pages())?;
         let session = test_session();
         let original = session.borrow().app.document_id();
         let (runtime, error) = Runtime::load_from(session.clone(), None);
@@ -1419,7 +1418,7 @@ mod tests {
         complete_zoom(&demo, None)?;
 
         let other = demo.directory.path().join("other.pdf");
-        fs::write(&other, crate::test_pdf::two_pages())?;
+        fs::write(&other, crate::pdf::fixtures::two_pages())?;
         assert!(matches!(
             demo.session.open_file(BODY_VIEW, &other)?,
             FileOpen::Pending
@@ -1681,7 +1680,7 @@ mod tests {
 
             let other = demo.directory.path().join(format!("other.{extension}"));
             if extension == "pdf" {
-                fs::write(&other, crate::test_pdf::two_pages())?;
+                fs::write(&other, crate::pdf::fixtures::two_pages())?;
             } else {
                 fs::write(&other, "Other Markdown")?;
             }
@@ -1883,7 +1882,7 @@ mod tests {
         let logs = dir.path().join("logs");
         let good = private.join("good.pdf");
         let bad = private.join("bad.pdf");
-        fs::write(&good, crate::test_pdf::two_pages())?;
+        fs::write(&good, crate::pdf::fixtures::two_pages())?;
         fs::write(&bad, "PDF content must not be logged")?;
         let state = test_session();
         let original = state.borrow().app.document_id();

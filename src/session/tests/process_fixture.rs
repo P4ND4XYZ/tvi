@@ -15,7 +15,7 @@ pub fn compile(directory: &std::path::Path) -> std::io::Result<std::path::PathBu
     } else {
         "process-fixture"
     });
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/process_fixture.rs");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/session/tests/process_fixture.rs");
     let mut child = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition=2024", "--crate-name=process_fixture"])
         .arg(source)

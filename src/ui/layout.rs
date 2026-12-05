@@ -615,7 +615,7 @@ mod tests {
         widgets::{Paragraph, Widget},
     };
 
-    const EXAMPLE: &str = include_str!("../../tests/fixtures/rendering.md");
+    const EXAMPLE: &str = include_str!("layout/fixtures/rendering.md");
 
     #[test]
     fn pdf_kitty_placement_spans_body_width_and_keeps_the_last_tile_rows()

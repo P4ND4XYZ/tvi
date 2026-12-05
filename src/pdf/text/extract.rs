@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn exact_literal_search_skips_unsupported_geometry() -> io::Result<()> {
-        let fixture = crate::test_pdf::search_geometry_pages();
+        let fixture = crate::pdf::fixtures::search_geometry_pages();
         let check = |query, expected: &[f64]| -> io::Result<()> {
             let hits = find(&fixture, 3, query)?;
             assert_eq!(hits.len(), expected.len(), "{query}: {hits:?}");
@@ -735,12 +735,12 @@ mod tests {
     #[test]
     fn equivalent_cid_widths_match_near_right_margin_and_on_another_line() -> io::Result<()> {
         let array = find(
-            &crate::test_pdf::cid_text_page("65 [500 500]", "Identity-H", false),
+            &crate::pdf::fixtures::cid_text_page("65 [500 500]", "Identity-H", false),
             1,
             "ハイ",
         )?;
         let range = find(
-            &crate::test_pdf::cid_text_page("65 66 500", "Identity-H", false),
+            &crate::pdf::fixtures::cid_text_page("65 66 500", "Identity-H", false),
             1,
             "ハイ",
         )?;
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn preserves_visible_text_before_and_after_hidden_and_vertical_text() -> io::Result<()> {
-        let fixture = crate::test_pdf::cid_text_page("65 66 500", "Identity-H", true);
+        let fixture = crate::pdf::fixtures::cid_text_page("65 66 500", "Identity-H", true);
         let hits = find(&fixture, 1, "ハイ")?;
         assert_eq!(
             hits.iter()
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn page_content_budget_rejects_expanded_content() {
-        let fixture = crate::test_pdf::search_geometry_pages();
+        let fixture = crate::pdf::fixtures::search_geometry_pages();
         assert!(
             matches!(find_with_budget(&fixture, 3, "Token", 32), Err(failure) if failure.reason == LIMIT.reason)
         );
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn image_only_page_has_no_hits() -> io::Result<()> {
-        let hits = find(&crate::test_pdf::image_only_page(), 1, "text")?;
+        let hits = find(&crate::pdf::fixtures::image_only_page(), 1, "text")?;
         assert!(hits.is_empty());
         Ok(())
     }
