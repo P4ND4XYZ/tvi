@@ -1,0 +1,627 @@
+use super::*;
+use crossterm::event::KeyCode::{
+    self, Backspace, Char, Down, End, Enter, Esc, Home, Left, Right, Up,
+};
+use ratatui::{
+    Terminal,
+    backend::{Backend, TestBackend},
+};
+
+#[path = "edit_files.rs"]
+mod edit_files;
+
+struct EditorHarness {
+    session: Rc<RefCell<Session>>,
+    runtime: Runtime,
+    terminal: Terminal<TestBackend>,
+    keys: InputQueue,
+}
+
+impl EditorHarness {
+    fn new(text: &str, width: u16, height: u16) -> Self {
+        Self::with_document(
+            document_from_markdown(Path::new("edit.md"), text.into()),
+            width,
+            height,
+            None,
+        )
+    }
+
+    fn with_document(document: Document, width: u16, height: u16, init: Option<PathBuf>) -> Self {
+        let session = Rc::new(RefCell::new(Session::new(document)));
+        let (runtime, error) = Runtime::load_from(session.clone(), init);
+        assert_eq!(error, None);
+        let mut harness = Self {
+            session,
+            runtime,
+            terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+            keys: InputQueue::default(),
+        };
+        harness.draw();
+        harness
+    }
+
+    fn with_layout<T>(&self, use_layout: impl FnOnce(&Layout<'_>) -> T) -> T {
+        let state = self.session.borrow();
+        if state.app.mode() == Mode::Insert || state.app.document().as_pdf().is_some() {
+            drop(state);
+            return use_layout(&Layout::empty_pdf());
+        }
+        if let Some(frame) = state.vcs_diff.frame().cloned() {
+            drop(state);
+            return use_layout(&frame.layout);
+        }
+        let comparison = state.app.comparison().cloned();
+        drop(state);
+        let display = self.session.borrow_mut().display();
+        use_layout(&markdown_frame_layout(
+            &display,
+            comparison.as_deref(),
+            self.terminal.backend().buffer().area.width,
+            ImageMode::Text,
+        ))
+    }
+
+    fn draw(&mut self) {
+        let session = self.session.clone();
+        let term = &mut self.terminal;
+        let width = term.backend().buffer().area.width;
+        let layout = {
+            let mut state = session.borrow_mut();
+            if state.app.mode() == Mode::Insert || state.app.document().as_pdf().is_some() {
+                Layout::empty_pdf()
+            } else if let Some(frame) = state.vcs_diff.frame().cloned() {
+                drop(state);
+                term.draw(|f| session.borrow_mut().draw(f, &frame.layout, &self.runtime))
+                    .unwrap();
+                return;
+            } else {
+                let display = state.display();
+                Layout::prepare(
+                    &display.document,
+                    state.app.comparison().map(Arc::as_ref),
+                    width,
+                    &display.images,
+                    ImageMode::Text,
+                )
+            }
+        };
+        term.draw(|f| session.borrow_mut().draw(f, &layout, &self.runtime))
+            .unwrap();
+    }
+
+    fn send(&mut self, key: KeyCode) -> bool {
+        self.send_event(KeyEvent::new(key, KeyModifiers::NONE))
+    }
+
+    fn send_event(&mut self, key: KeyEvent) -> bool {
+        if self.session.borrow().edit_files.modal() && !self.session.borrow().edit_files.ready() {
+            self.draw();
+        }
+        let mut keys = std::mem::take(&mut self.keys);
+        let matched = self.with_layout(|layout| {
+            let drawn = self.session.borrow().shown_confirmation().is_some();
+            let (event, fresh) = keys
+                .next_event(&self.session, drawn, Duration::ZERO, |request| {
+                    Ok(match request {
+                        InputRead::Buffered => BufferedInput::Empty,
+                        InputRead::Wait(_) => BufferedInput::Event(Event::Key(key)),
+                    })
+                })
+                .unwrap();
+            keys.dispatch_event(
+                event,
+                fresh,
+                &self.session,
+                &self.runtime,
+                layout,
+                layout.body_search_text(),
+            )
+        });
+        self.keys = keys;
+        self.draw();
+        matched
+    }
+
+    fn press(&mut self, keys: impl IntoIterator<Item = KeyCode>) {
+        for key in keys {
+            assert!(self.send(key), "unmatched {key:?}");
+        }
+    }
+
+    fn type_chars(&mut self, text: &str) {
+        self.press(text.chars().map(Char));
+    }
+
+    fn source(&self) -> String {
+        self.session
+            .borrow()
+            .app
+            .document()
+            .markdown()
+            .unwrap()
+            .text()
+            .to_owned()
+    }
+
+    fn row(&self, row: u16) -> String {
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.width)
+            .map(|col| buffer[(col, row)].symbol())
+            .collect()
+    }
+
+    fn mode(&self) -> Mode {
+        self.session.borrow().app.mode()
+    }
+
+    fn cursor(&mut self) -> Position {
+        self.terminal.backend_mut().get_cursor_position().unwrap()
+    }
+
+    fn begin_comparison(&self) -> super::super::vcs_diff::Geometry {
+        let mut state = self.session.borrow_mut();
+        state.vcs_diff.set_launcher(Box::new(|work, cancelled| {
+            let (send, rx) = std::sync::mpsc::channel();
+            send.send(
+                work.compute(|_| Ok(Some("base".into())), &cancelled)
+                    .unwrap(),
+            )
+            .unwrap();
+            Ok(rx)
+        }));
+        state.vcs_diff.draw_inline_for_test();
+        assert!(state.open_vcs_diff(Ok(None)).unwrap());
+        super::super::vcs_diff::Geometry {
+            width: self.terminal.backend().buffer().area.width,
+            mode: ImageMode::Text,
+        }
+    }
+}
+
+#[test]
+fn insert_boundaries_use_original_lines_even_on_a_wrapped_row_and_undo_together() {
+    let source = "# ABCDEFGHIJK\r\n\r\nend";
+    for (key, expected) in [
+        ('i', "# ABCDEFG!HIJK\r\n\r\nend"),
+        ('a', "# ABCDEFGH!IJK\r\n\r\nend"),
+        ('I', "!# ABCDEFGHIJK\r\n\r\nend"),
+        ('A', "# ABCDEFGHIJK!\r\n\r\nend"),
+        ('o', "# ABCDEFGHIJK\r\n!\r\n\r\nend"),
+        ('O', "!\r\n# ABCDEFGHIJK\r\n\r\nend"),
+    ] {
+        let mut h = EditorHarness::new(source, 8, 5);
+        h.press([Right; 7]);
+        assert!(h.cursor().y > 0);
+        h.press([Char(key), Char('!'), Esc]);
+        assert_eq!(h.mode(), Mode::Normal);
+        assert_eq!(h.source(), expected, "{key}");
+        assert!(h.session.borrow().app.markdown_dirty());
+        h.press([Char('u')]);
+        assert_eq!(h.source(), source, "{key}");
+        assert_eq!(h.session.borrow().app.cursor_source().unwrap().start, 9);
+        assert!(!h.session.borrow().app.markdown_dirty());
+    }
+}
+
+#[test]
+fn source_line_insert_keys_can_edit_a_rule_without_a_cursor_cell() {
+    for (key, expected) in [
+        ('I', "!---\r\n"),
+        ('A', "---!\r\n"),
+        ('o', "---\r\n!\r\n"),
+        ('O', "!\r\n---\r\n"),
+    ] {
+        let input = "---\r\n";
+        let mut h = EditorHarness::new(input, 40, 4);
+        assert!(h.session.borrow().app.cursor_source().is_none());
+        h.press([Char('x')]);
+        assert_eq!(h.source(), input);
+        h.press([Char(key)]);
+        assert_eq!(h.mode(), Mode::Insert, "{key}");
+        h.press([Char('!'), Esc]);
+        assert_eq!(h.source(), expected, "{key}");
+        h.press([Char('u')]);
+        assert_eq!(h.source(), input);
+    }
+}
+
+#[test]
+fn line_insert_targets_the_requested_rule_not_the_first_rule_in_view() {
+    let mut h = EditorHarness::new("---\n\n***\n", 40, 6);
+    h.session.scroll_to_line(BODY_VIEW, 3).unwrap();
+    h.draw();
+    assert_eq!(h.session.borrow().app.top_row(), 0);
+    h.press([Char('O'), Char('!'), Esc]);
+    assert_eq!(h.source(), "---\n\n!\n***\n");
+}
+
+#[test]
+fn empty_insert_renders_raw_source_scrolls_with_caret_and_returns_near_the_edit() {
+    let mut h = EditorHarness::new("", 40, 4);
+    h.press([Char('i')]);
+    assert!(h.row(3).starts_with("INSERT"));
+    assert_eq!(h.cursor(), Position::new(0, 0));
+    for line in ["**first**", "**second**", "**third**"] {
+        h.type_chars(line);
+        h.press([Enter, Enter]);
+    }
+    h.type_chars("**end!**");
+    assert_eq!(h.row(2).trim_end(), "**end!**");
+    assert!(h.row(3).contains("[+]"));
+    assert_eq!(h.cursor(), Position::new(8, 2));
+    h.press([Home, Right, Right, Right, End, Left, Left, Backspace]);
+    assert_eq!(h.row(2).trim_end(), "**end**");
+    assert_eq!(h.cursor(), Position::new(5, 2));
+    h.press([Up, Up, Down, Down]);
+    assert_eq!(h.cursor(), Position::new(5, 2));
+    h.press([Esc]);
+    assert_eq!(h.row(2).trim_end(), "end");
+    assert!(h.row(3).starts_with("NORMAL"));
+    assert_eq!(h.cursor(), Position::new(2, 2));
+    h.press([Char('u')]);
+    assert_eq!(h.source(), "");
+    assert!(!h.row(3).contains("[+]"));
+}
+
+#[test]
+fn caret_stays_visible_after_wide_source_wraps_and_resizes() {
+    let mut h = EditorHarness::new("あい", 4, 3);
+    h.press([Char('A')]);
+    assert_eq!(h.row(0).trim_end(), "あ い");
+    assert_eq!(h.cursor(), Position::new(0, 1));
+    h.press([Left]);
+    assert_eq!(h.cursor(), Position::new(2, 0));
+    h.terminal.backend_mut().resize(3, 3);
+    h.draw();
+    assert_eq!(h.cursor(), Position::new(0, 1));
+    h.press([Char('!'), Esc]);
+    assert_eq!(h.source(), "あ!い");
+}
+
+#[test]
+fn normal_delete_and_undo_are_per_source_grapheme() {
+    let original = "**か\u{3099}👩‍💻Z**";
+    let mut h = EditorHarness::new(original, 40, 4);
+    h.press([Char('x')]);
+    assert_eq!(h.source(), "**👩‍💻Z**");
+    h.press([Char('x')]);
+    assert_eq!(h.source(), "**Z**");
+    h.press([Char('u')]);
+    assert_eq!(h.source(), "**👩‍💻Z**");
+    h.press([Char('u')]);
+    assert_eq!(h.source(), original);
+}
+
+#[test]
+fn append_uses_the_end_of_a_single_decoded_entity() {
+    let mut h = EditorHarness::new("&amp; tail", 40, 4);
+    h.press([Char('a'), Char('!'), Esc]);
+    assert_eq!(h.source(), "&amp;! tail");
+    h.press([Char('u')]);
+    assert_eq!(h.source(), "&amp; tail");
+}
+
+#[test]
+fn decoded_entity_is_an_owned_visual_token_but_not_one_source_grapheme() {
+    let mut h = EditorHarness::new("&amp; tail", 40, 4);
+    h.press([Char('x')]);
+    assert_eq!(h.source(), "&amp; tail");
+    h.press([Char('v'), Char('x')]);
+    assert_eq!(h.source(), " tail");
+}
+
+#[test]
+fn visual_delete_removes_owned_text_without_removing_delimiters() {
+    let original = "**ab** *cd* tail\r\n\r\nlast line\r\n\r\nrest";
+    let mut h = EditorHarness::new(original, 8, 6);
+    h.press([Char('v'), Right, Right, Right, Right, Char('x')]);
+    assert_eq!(h.mode(), Mode::Normal);
+    assert_eq!(h.source(), "****** tail\r\n\r\nlast line\r\n\r\nrest");
+    h.press([Char('u')]);
+    assert_eq!(h.source(), original);
+}
+
+#[test]
+fn visual_line_delete_includes_original_crlf_and_hidden_lines_inside_selection() {
+    let original = "**ab** *cd* tail\r\n\r\nlast line\r\n\r\nrest";
+    let mut h = EditorHarness::new(original, 8, 6);
+    h.press([Char('V'), Down, Char('x')]);
+    assert_eq!(h.source(), "\r\nrest");
+    h.press([Char('u')]);
+    assert_eq!(h.source(), original);
+}
+
+#[test]
+fn visual_delete_across_table_cells_refuses_without_leaving_selection() {
+    let source = "| Alpha | Beta |\n| --- | --- |\n| a | b |\n";
+    let mut h = EditorHarness::new(source, 40, 6);
+    h.press([Char('v'), Char('w')]);
+    let span = h.session.borrow().app.visual_source().unwrap();
+    assert_eq!(&source[span.start..span.end], "Alpha | B");
+    h.press([Char('x')]);
+    assert_eq!(h.mode(), Mode::Visual);
+    assert_eq!(h.session.borrow().app.visual_source(), Some(span));
+    assert_eq!(h.source(), source);
+    assert!(h.session.borrow().app.notice().is_some());
+    h.press([Esc, Char('v'), Char('x')]);
+    assert_eq!(h.source(), "| Alpha | eta |\n| --- | --- |\n| a | b |\n");
+}
+
+#[test]
+fn insert_is_not_a_prompt_or_lua_mapping_mode_and_float_has_priority() {
+    let scratch = Scratch::new().unwrap();
+    let init = scratch.init(r#"
+        local view = tvi.ui.current_view()
+        tvi.keymap.set("normal", "x", function() tvi.ui.notify("normal mapping") end)
+        tvi.command.add("OpenTestFloat", function()
+            view:open_float({lines = {"float"}, on_key = function() tvi.ui.notify("float mapping") end})
+        end)
+    "#).unwrap();
+    let doc = document_from_markdown(Path::new("edit.md"), "body".into());
+    let mut h = EditorHarness::with_document(doc, 50, 6, Some(init));
+    h.press([Char('x')]);
+    assert_eq!(h.session.borrow().app.notice(), Some("normal mapping"));
+    h.press([Char('i')]);
+    h.type_chars("x:/?u");
+    assert_eq!(h.source(), "x:/?ubody");
+    assert_eq!(h.session.borrow().app.prompt(), "");
+    assert_eq!(h.session.cursor_position(BODY_VIEW).unwrap(), None);
+    assert!(
+        h.runtime
+            .run_command("OpenTestFloat", DocumentKind::Markdown)
+            .unwrap()
+    );
+    h.press([Char('i')]);
+    assert_eq!(h.source(), "x:/?ubody");
+    assert_eq!(h.session.borrow().app.notice(), Some("float mapping"));
+    h.press([Esc]);
+    assert_eq!(h.mode(), Mode::Insert);
+    h.press([Esc]);
+    assert_eq!(h.mode(), Mode::Normal);
+}
+
+#[test]
+fn normal_lua_prefix_wins_but_failed_prefix_replays_into_insert() {
+    let scratch = Scratch::new().unwrap();
+    let init = scratch
+        .init(
+            r#"
+        tvi.keymap.set("normal", "ii", function() tvi.ui.notify("normal sequence") end)
+    "#,
+        )
+        .unwrap();
+    let doc = document_from_markdown(Path::new("edit.md"), "body".into());
+    let mut h = EditorHarness::with_document(doc, 50, 6, Some(init));
+    assert!(!h.send(Char('i')));
+    h.press([Char('i')]);
+    assert_eq!(h.mode(), Mode::Normal);
+    assert_eq!(h.session.borrow().app.notice(), Some("normal sequence"));
+
+    assert!(!h.send(Char('i')));
+    h.press([Char('z')]);
+    assert_eq!(h.mode(), Mode::Insert);
+    let replay = h.keys.pop_replayed().unwrap();
+    assert_eq!(replay.code, Char('z'));
+    h.press([replay.code, Esc]);
+    assert_eq!(h.source(), "zbody");
+}
+
+#[test]
+fn markdown_indexes_and_saved_baseline_follow_distinct_lifetimes() {
+    let original = "[old](old.md)";
+    let mut h = EditorHarness::new(original, 60, 6);
+    let (document, link) = {
+        let state = h.session.borrow();
+        (state.app.document_id(), state.app.links()[0].id)
+    };
+    h.type_chars("/new");
+    h.press([Enter, Char('A')]);
+    h.type_chars(" [new](new.md) ![caption](pic.png)");
+    h.press([Esc]);
+    {
+        let mut state = h.session.borrow_mut();
+        let app = &mut state.app;
+        assert_eq!(app.document_id(), document);
+        assert!(app.resolve_link(link).is_err());
+        assert_eq!(app.links()[1].target, "new.md");
+        assert_eq!(app.search_selection().unwrap().1, 2);
+        assert_eq!(
+            app.document().markdown().unwrap().resources().image_count,
+            1
+        );
+        assert_eq!(app.markdown_saved_text(), Some(original));
+        app.mark_markdown_saved();
+        assert!(!app.markdown_dirty());
+    }
+    h.press([Char('u')]);
+    assert_eq!(h.source(), original);
+    assert!(h.session.borrow().app.markdown_dirty());
+}
+
+#[test]
+fn visual_delete_does_not_remove_escape_or_math_syntax() {
+    for source in [r"\* x", "$value$"] {
+        let mut h = EditorHarness::new(source, 40, 6);
+        h.press([Char('v'), Char('x')]);
+        assert_eq!(h.source(), source);
+        assert_eq!(h.mode(), Mode::Visual);
+    }
+}
+
+#[test]
+fn watched_reload_does_not_overwrite_dirty_source_and_updates_the_clean_baseline() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("edit.md");
+    fs::write(&path, "body").unwrap();
+    let doc = read_document(&path).unwrap();
+    let mut h = EditorHarness::with_document(doc, 40, 6, None);
+    h.press([Char('x')]);
+    fs::write(path, "external").unwrap();
+    let now = Instant::now();
+    let mut reload = watch::Reload::default();
+    let epoch = h.session.borrow().app.display_epoch();
+    reload.queue_change_for_test(epoch, now);
+    assert!(reload.poll(&mut h.session.borrow_mut(), now, false));
+    assert_eq!(h.source(), "ody");
+    assert_eq!(h.session.borrow().app.markdown_saved_text(), Some("body"));
+    h.press([Esc]);
+    h.press([Char('u')]);
+    assert!(reload.poll(&mut h.session.borrow_mut(), now, false));
+    h.draw();
+    assert_eq!(h.source(), "external");
+    assert_eq!(
+        h.session.borrow().app.markdown_saved_text(),
+        Some("external")
+    );
+    h.press([Char('u')]);
+    assert_eq!(h.source(), "external");
+}
+
+#[test]
+fn comparison_is_read_only_while_opening_showing_and_closing() {
+    let mut h = EditorHarness::new("before", 48, 7);
+    h.press([Char('A'), Char('!'), Esc]);
+    h.session.borrow_mut().app.mark_markdown_saved();
+    let geometry = h.begin_comparison();
+    h.type_chars("iaIAoOxu");
+    for command in [":w", ":e!"] {
+        h.type_chars(command);
+        h.press([Enter]);
+        assert_eq!(
+            h.session.borrow().app.notice(),
+            Some("このビューは編集できません")
+        );
+    }
+    assert_eq!(h.mode(), Mode::Normal);
+    assert_eq!(h.source(), "before!");
+    assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+    h.draw();
+    h.type_chars(":e!");
+    h.press([Enter]);
+    assert_eq!(
+        h.session.borrow().app.notice(),
+        Some("このビューは編集できません")
+    );
+    h.press([Char('v'), Char('x')]);
+    let span = h.session.borrow().app.visual_source().unwrap();
+    assert_eq!(h.source(), "before!");
+    h.session.borrow_mut().close_vcs_diff();
+    h.press([Char('x')]);
+    assert_eq!(h.session.borrow().app.visual_source(), Some(span));
+    assert_eq!(h.source(), "before!");
+    h.press([Esc, Char('u')]);
+    assert_eq!(h.source(), "before!");
+    h.type_chars(":w");
+    h.press([Enter]);
+    assert_eq!(
+        h.session.borrow().app.notice(),
+        Some("このビューは編集できません")
+    );
+    assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+    h.draw();
+    h.press([Char('u')]);
+    assert_eq!(h.source(), "before");
+}
+
+#[test]
+fn managed_frame_after_closing_diff_does_not_survive_source_changes() {
+    for (keys, expected) in [
+        (&[Char('u')][..], "before"),
+        (&[Char('x')][..], "efore!"),
+        (&[Char('A'), Char('?'), Esc][..], "before!?"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("edit.md");
+        fs::write(&path, "before").unwrap();
+        let mut h = EditorHarness::with_document(read_document(&path).unwrap(), 48, 7, None);
+        h.press([Char('A'), Char('!'), Esc]);
+        h.type_chars(":w");
+        h.press([Enter]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "before!");
+        let geometry = h.begin_comparison();
+        assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+        h.draw();
+        h.session.borrow_mut().close_vcs_diff();
+        assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+        h.draw();
+        assert!(h.session.borrow().vcs_diff.frame().is_some());
+        assert_eq!(h.row(0).trim_end(), "before!");
+
+        h.press(keys.iter().copied());
+        let now = Instant::now();
+        let mut reload = watch::Reload::default();
+        {
+            let mut state = h.session.borrow_mut();
+            reload.queue_change_for_test(state.app.display_epoch(), now);
+            assert_eq!(
+                poll_markdown_handoff(&mut state, &mut reload, now, false, |_| Ok(Some(geometry)))
+                    .unwrap(),
+                (false, false)
+            );
+        }
+        assert_eq!(h.row(0).trim_end(), expected, "{keys:?}");
+        assert_eq!(h.source(), expected);
+    }
+}
+
+#[test]
+fn replacing_markdown_after_diff_close_retires_the_managed_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("edit.md");
+    fs::write(&path, "before").unwrap();
+    let mut h = EditorHarness::with_document(read_document(&path).unwrap(), 48, 7, None);
+    let geometry = h.begin_comparison();
+    assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+    h.draw();
+    h.session.borrow_mut().close_vcs_diff();
+    assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+    h.draw();
+    assert!(h.session.borrow().vcs_diff.frame().is_some());
+
+    fs::write(&path, "external").unwrap();
+    h.type_chars(":e!");
+    h.press([Enter]);
+    assert!(h.session.borrow().vcs_diff.frame().is_none());
+    assert_eq!(h.row(0).trim_end(), "external");
+}
+
+#[cfg(windows)]
+#[test]
+fn pdf_ignores_editing_keys_and_cannot_apply_source_mutations() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fixture.pdf");
+    fs::write(&path, crate::pdf::fixtures::two_pages()).unwrap();
+    let mut worker = crate::pdf::Worker::default();
+    let file = path.clone();
+    let page = worker
+        .submit(move |renderer| renderer.open(&file))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    let mut h = EditorHarness::with_document(Document::pdf(path, page, 1.0), 40, 6, None);
+    let id = h.session.borrow().app.document_id();
+    for ch in "iaIAoOxu".chars() {
+        assert!(!h.send(Char(ch)));
+    }
+    for command in [":w", ":e!"] {
+        h.type_chars(command);
+        h.press([Enter]);
+        assert_eq!(
+            h.session.borrow().app.notice(),
+            Some("このビューは編集できません")
+        );
+    }
+    let mut s = h.session.borrow_mut();
+    for action in [
+        Action::StartInsert(crate::app::edit::InsertKind::Before),
+        Action::DeleteSource,
+        Action::UndoEdit,
+    ] {
+        s.apply(action, &Layout::empty_pdf(), "");
+        assert_eq!(s.app.mode(), Mode::Normal);
+        assert_eq!(s.app.document_id(), id);
+        assert!(!s.app.markdown_dirty());
+    }
+}

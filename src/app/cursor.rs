@@ -13,6 +13,9 @@ pub(crate) struct CursorCell {
     pub search_start: usize,
     pub search_end: usize,
     pub whitespace: bool,
+    pub contiguous: bool,
+    pub editable: bool,
+    pub table_cell: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +96,44 @@ impl CursorGrid {
 
     fn source_cell(&self, index: usize) -> Option<CursorCell> {
         self.by_source.get(index).map(|&i| self.cells[i])
+    }
+
+    pub(super) fn nearest_source(&self, at: usize) -> Option<CursorCell> {
+        let next = self.source_index(at);
+        let after = self.source_cell(next);
+        let before = next.checked_sub(1).and_then(|i| self.source_cell(i));
+        match (before, after) {
+            (_, Some(cell)) if cell.source.start == at => Some(cell),
+            (Some(left), Some(right))
+                if at.saturating_sub(left.source.end) <= right.source.start - at =>
+            {
+                Some(left)
+            }
+            (left, right) => right.or(left),
+        }
+    }
+
+    pub(super) fn selected_edit_ranges(
+        &self,
+        selection: SourceSpan,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
+        let mut ranges = Vec::new();
+        let mut group = None;
+        for cell in self
+            .cells
+            .iter()
+            .filter(|cell| cell.source.intersects(selection))
+        {
+            if !cell.editable
+                || cell.source.start < selection.start
+                || cell.source.end > selection.end
+                || *group.get_or_insert(cell.table_cell) != cell.table_cell
+            {
+                return None;
+            }
+            ranges.push(cell.source.start..cell.source.end);
+        }
+        (!ranges.is_empty()).then_some(ranges)
     }
 
     pub(crate) fn on_source_line(&self, start: usize, end: usize) -> Option<CursorCell> {
@@ -350,6 +391,12 @@ impl App {
         } else if row >= top + height {
             self.viewport.show(row + 1 - height, rows);
         }
+    }
+
+    pub(super) fn place_edited_cursor(&mut self, rows: &impl ViewRows, cell: CursorCell) {
+        self.cursor.point = Some(cell.point());
+        self.cursor.follow = true;
+        self.reveal_cursor(cell.row, rows);
     }
 
     pub(super) fn place_visible_cursor(&mut self, grid: &CursorGrid, last: bool) {

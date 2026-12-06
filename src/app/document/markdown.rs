@@ -2,11 +2,11 @@ use std::{ops::Range, sync::Arc};
 
 use crate::markdown::{MarkdownResources, SourceSpan};
 
-use super::super::{Direction, ViewRows, Viewport, search::Search};
+use super::super::{Direction, ViewRows, Viewport, edit::EditBuffer, search::Search};
 use super::DocumentLink;
 
 pub(crate) struct Markdown {
-    text: Arc<String>,
+    pub(in crate::app) edit: EditBuffer,
     links: Vec<DocumentLink>,
     resources: MarkdownResources,
     search: Search,
@@ -15,7 +15,7 @@ pub(crate) struct Markdown {
 impl Markdown {
     pub(super) fn new(text: Arc<String>, links: Vec<DocumentLink>) -> Self {
         Self {
-            text,
+            edit: EditBuffer::new(text),
             links,
             resources: MarkdownResources::default(),
             search: Search::default(),
@@ -23,15 +23,15 @@ impl Markdown {
     }
 
     pub(crate) fn text(&self) -> &str {
-        &self.text
+        self.shared_text()
     }
 
     pub(crate) fn shared_text(&self) -> &Arc<String> {
-        &self.text
+        self.edit.shared_text()
     }
 
     pub(in crate::app) fn source_line(&self, byte: usize) -> SourceSpan {
-        let text = self.text.as_bytes();
+        let text = self.text().as_bytes();
         let start = text[..byte]
             .iter()
             .rposition(|&b| b == b'\n')
@@ -45,7 +45,7 @@ impl Markdown {
 
     pub(crate) fn source_coordinates(&self, span: SourceSpan) -> [(usize, usize); 2] {
         [span.start, span.end].map(|byte| {
-            let prefix = &self.text.as_bytes()[..byte];
+            let prefix = &self.text().as_bytes()[..byte];
             let start = prefix
                 .iter()
                 .rposition(|&byte| byte == b'\n')
@@ -67,6 +67,16 @@ impl Markdown {
         self.resources = resources;
     }
 
+    pub(super) fn replace_indexes(
+        &mut self,
+        resources: MarkdownResources,
+        links: Vec<DocumentLink>,
+    ) {
+        self.resources = resources;
+        self.links = links;
+        self.search.invalidate_offsets();
+    }
+
     pub(super) fn diagram_state(&self) -> crate::markdown::DiagramState {
         self.resources.diagram_state()
     }
@@ -77,7 +87,7 @@ impl Markdown {
     }
 
     pub(super) fn display_input(&mut self) -> (&str, &mut MarkdownResources) {
-        (&self.text, &mut self.resources)
+        (self.edit.shared_text(), &mut self.resources)
     }
 
     pub(super) fn freeze_for_history(&mut self) {

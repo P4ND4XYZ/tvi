@@ -1,4 +1,5 @@
 mod diff;
+pub(crate) mod editor;
 pub mod float;
 mod images;
 pub mod input;
@@ -13,7 +14,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Text},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -28,6 +29,112 @@ pub(crate) fn comparison_work_width(width: u16) -> u16 {
     layout::diff::columns(width).2
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct EditPrompt {
+    pub question: &'static str,
+    pub choices: &'static str,
+    pub compact_question: &'static str,
+    pub compact: &'static str,
+}
+
+fn edit_confirmation_lines(
+    width: u16,
+    height: u16,
+    prompt: EditPrompt,
+) -> (Vec<String>, bool, bool) {
+    let mut bordered = width >= 4 && height >= 4;
+    let lines_for = |border: bool| {
+        let inner = usize::from(width - 2 * u16::from(border));
+        (
+            wrap_confirmation(prompt.question, inner),
+            wrap_confirmation(prompt.choices, inner),
+        )
+    };
+    let (mut question, mut choices) = lines_for(bordered);
+    if question.len() + choices.len() + 2 * usize::from(bordered) > usize::from(height) {
+        bordered = false;
+        (question, choices) = lines_for(false);
+    }
+    let available = usize::from(height) - 2 * usize::from(bordered);
+    if question.len() + choices.len() > available {
+        question = wrap_confirmation(prompt.compact_question, usize::from(width));
+        choices = wrap_confirmation(prompt.compact, usize::from(width));
+    }
+    let complete = question.len() + choices.len() <= available;
+    if !complete {
+        // Show whatever fits, but never arm a confirmation whose warning and
+        // controls could not both be displayed.
+        question.truncate(available.saturating_sub(choices.len()));
+    }
+    question.extend(choices);
+    (question, bordered, complete)
+}
+
+pub(crate) fn confirmation_fits(area: Rect, prompt: EditPrompt) -> bool {
+    !area.is_empty() && edit_confirmation_lines(area.width.min(66), area.height, prompt).2
+}
+
+pub(crate) fn draw_edit_confirmation(
+    frame: &mut Frame<'_>,
+    prompt: EditPrompt,
+    scheme: &Colorscheme,
+) {
+    let area = frame.area();
+    let width = area.width.min(66);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+    let (question, bordered, _) = edit_confirmation_lines(width, area.height, prompt);
+    let height = u16::try_from(question.len() + 2 * usize::from(bordered))
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let target = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let style = scheme.apply(Group::FloatNormal, Style::default());
+    frame.render_widget(Clear, target);
+    let content = Paragraph::new(question.join("\n"));
+    let content = if bordered {
+        content.block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(scheme.apply(Group::FloatBorder, Style::default())),
+        )
+    } else {
+        content
+    };
+    frame.render_widget(content.style(style), target);
+}
+
+// Built-in confirmation labels are ASCII. Hard-wrap a long word when even
+// it cannot fit; count the exact rendered lines rather than guessing height.
+fn wrap_confirmation(text: &str, width: usize) -> Vec<String> {
+    debug_assert!(text.is_ascii());
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for mut word in text.split_ascii_whitespace() {
+        if !line.is_empty() && line.len() + 1 + word.len() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        while word.len() > width {
+            let (row, rest) = word.split_at(width);
+            lines.push(row.to_owned());
+            word = rest;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 use crate::markdown::{MarkdownRenderer, RenderedMarkdown};
 
@@ -37,7 +144,7 @@ fn prepare(renderer: &impl MarkdownRenderer, markdown: &str, width: u16) -> Rend
 }
 
 pub fn body_area(area: Rect, mode: Mode) -> Rect {
-    let chrome = if matches!(mode, Mode::Normal | Mode::Visual) {
+    let chrome = if matches!(mode, Mode::Normal | Mode::Visual | Mode::Insert) {
         1
     } else {
         2
@@ -119,12 +226,7 @@ pub(crate) fn draw_with_images(
             layout.draw_images_at(frame, work, app.top_row(), center, overlay_area);
         }
     }
-    let status = Rect::new(area.x, body.bottom(), area.width, 1);
-    frame.render_widget(
-        Paragraph::new(status_line(app, layout.rows().len()))
-            .style(scheme.apply(Group::Status, Style::new().add_modifier(Modifier::REVERSED))),
-        status,
-    );
+    draw_status(frame, app, body, layout.rows().len(), app.top_row(), scheme);
 
     if let Some(prefix) = prompt_prefix(app.mode()) {
         let prompt_y = area.bottom().saturating_sub(1);
@@ -189,7 +291,7 @@ fn highlight_visual(frame: &mut Frame<'_>, app: &App, body: Rect, layout: &Layou
 
 fn prompt_prefix(mode: Mode) -> Option<&'static str> {
     match mode {
-        Mode::Normal | Mode::Visual => None,
+        Mode::Normal | Mode::Visual | Mode::Insert => None,
         Mode::Command => Some(":"),
         Mode::Search(Direction::Forward) => Some("/"),
         Mode::Search(Direction::Backward) => Some("?"),
@@ -210,17 +312,34 @@ fn prompt_suffix(prompt: &str, budget: u16) -> (&str, u16) {
     (&prompt[start..], width)
 }
 
-fn status_line(app: &App, len: usize) -> String {
+fn draw_status(
+    frame: &mut Frame<'_>,
+    app: &App,
+    body: Rect,
+    len: usize,
+    top: usize,
+    scheme: &Colorscheme,
+) {
+    let status = Rect::new(body.x, body.bottom(), body.width, 1);
+    frame.render_widget(
+        Paragraph::new(status_line(app, len, top))
+            .style(scheme.apply(Group::Status, Style::new().add_modifier(Modifier::REVERSED))),
+        status,
+    );
+}
+
+fn status_line(app: &App, len: usize, top: usize) -> String {
     use std::fmt::Write as _;
 
     let mode = match app.mode() {
         Mode::Normal => "NORMAL",
         Mode::Visual if app.visual_line() => "V-LINE",
         Mode::Visual => "VISUAL",
+        Mode::Insert => "INSERT",
         Mode::Command => "COMMAND",
         Mode::Search(_) => "SEARCH",
     };
-    let row = if len == 0 { 0 } else { app.top_row() + 1 };
+    let row = if len == 0 { 0 } else { top + 1 };
     let mut text = if let Some(pdf) = app.document().as_pdf() {
         let page = pdf.page();
         format!(
@@ -231,7 +350,12 @@ fn status_line(app: &App, len: usize) -> String {
     } else {
         format!("{mode}  {row}/{len}")
     };
-    if let Some((index, total)) = app.search_selection() {
+    if app.markdown_dirty() {
+        text.push_str("  [+]");
+    }
+    if app.mode() != Mode::Insert
+        && let Some((index, total)) = app.search_selection()
+    {
         let state = if app.search_highlights_enabled() {
             ""
         } else {
@@ -239,7 +363,7 @@ fn status_line(app: &App, len: usize) -> String {
         };
         let result = write!(text, "  [{index}/{total}{state}]");
         debug_assert!(result.is_ok(), "formatting to String cannot fail");
-    } else if !app.search_query().is_empty() {
+    } else if app.mode() != Mode::Insert && !app.search_query().is_empty() {
         text.push_str("  [0/0]");
     }
     if let Some(notice) = app.notice() {
@@ -308,13 +432,17 @@ const HELP: &str = "Help (Esc to close)\n\
     */#  Search word or selection forward/backward\n\
     ^/$  First nonblank/last character of the displayed row\n\
     v/V  Select characters/source lines   y  Copy selection   Esc  Leave selection\n\
+    i/a  Insert before/after   I/A  Insert at source line start/end\n\
+    o/O  Open source line below/above   Esc  Return to Markdown\n\
+    x  Delete source character/selection   u  Undo an edit\n\
     PDF: j/↓ k/↑  Scroll line down/up\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\
     n/N  Next/reverse match   :noh / :nohlsearch Hide highlights\n\
     ff  Find files   Ctrl-o  Return from a file jump\n\
     Backspace Edit   Enter Confirm   Esc Cancel\n\
-    F1 / :help Help   :q / :quit Quit";
+    :w Save Markdown   :e! Reload Markdown from disk\n\
+    F1 / :help Help   :q / :quit Quit   :q! Quit without saving";
 
 #[cfg(test)]
 mod tests {

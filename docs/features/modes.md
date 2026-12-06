@@ -4,13 +4,14 @@
 
 ## 概要
 
-本文の閲覧、選択、コマンド入力、検索語入力を区別するため、NORMAL、VISUAL、COMMAND、SEARCHの4モードを持ちます。
+本文の閲覧、選択、原稿の編集、コマンド入力、検索語入力を区別します。
 起動時はNORMALモードです。
 
 | モード | 役割 |
 |---|---|
 | NORMAL | 文書の閲覧、[移動](navigation.md)、検索結果への移動 |
 | VISUAL | Markdown本文の文字選択・行選択。入力欄は表示しない |
+| INSERT | Markdownの原稿を表示して編集する。[編集キーと操作](editing.md#原稿を編集する) |
 | COMMAND | `:`に続くコマンドの入力 |
 | SEARCH | `/`または`?`に続く検索語の入力 |
 
@@ -20,14 +21,17 @@
 |---|---|---|
 | NORMAL (Markdown) | `v` | カーソル下の1文字（書記素）を選び、VISUALへ移る。選べる文字がなければ移らない |
 | NORMAL (Markdown) | `V`（Shift+v） | カーソル下の元ファイルの1行全体を選び、VISUALへ移る。選べる文字がなければ移らない |
+| NORMAL (Markdown通常表示) | `i` / `a` / `I` / `A` / `o` / `O` | [原稿の挿入位置](editing.md#原稿を編集する)を選び、INSERTへ移る |
 | VISUAL | [カーソル移動](navigation.md) | 選択を始めた位置を固定し、カーソル側の端点だけを動かす |
 | VISUAL | `y` | [選択した本文をコピー](#選択した本文のコピー)。成功時は選択を解除してNORMALへ戻る。カーソルはその場に残る |
+| VISUAL (Markdown通常表示) | `x` | [選択範囲を削除](editing.md#削除と取り消し)。成功時はNORMALへ戻る |
 | VISUAL | `*` / `#` | 選択した本文を前方/後方へ検索し、NORMALへ戻る |
 | VISUAL | `Esc` | 選択のみを解除してNORMALへ戻る。カーソルはその場に残る |
+| INSERT | `Esc` | 編集を保持したままNORMALの整形表示に戻る。保存はしない |
 | NORMAL | `:` | COMMANDへ移り、コマンド入力を開始 |
 | NORMAL | `/` | SEARCHへ移り、前方検索の入力を開始 |
 | NORMAL | `?` | SEARCHへ移り、後方検索の入力を開始 |
-| COMMAND | `Enter` | コマンドを実行し、終了コマンド以外はNORMALへ戻る |
+| COMMAND | `Enter` | コマンドを実行し、終了しない場合はNORMALへ戻る |
 | SEARCH | `Enter` | 検索を確定してNORMALへ戻る |
 | COMMAND / SEARCH | `Esc` | 入力をキャンセルしてNORMALへ戻る |
 

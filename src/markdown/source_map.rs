@@ -54,9 +54,15 @@ pub(crate) struct SourceMap {
     // Displayed fallback for an image with no description, not caption text.
     pub(crate) image_paths: BTreeMap<usize, Vec<Range<usize>>>,
     suffixes: BTreeMap<usize, Vec<LinkSuffix>>,
+    // Rendered source syntax may remain navigable but isn't owned body text.
+    protected: BTreeMap<usize, Vec<Range<usize>>>,
 }
 
 impl SourceMap {
+    pub(super) fn protect(&mut self, row: usize, bytes: Range<usize>) {
+        self.protected.entry(row).or_default().push(bytes);
+    }
+
     pub(super) fn link_suffix(&mut self, row: usize, bytes: Range<usize>, source: Range<usize>) {
         self.suffixes
             .entry(row)
@@ -186,11 +192,28 @@ impl SourceMap {
     }
 
     pub(crate) fn span(&self, line: usize, bytes: Range<usize>) -> Option<SourceSpan> {
+        self.mapped_span(line, bytes, false)
+    }
+
+    /// Unlike navigation, editing cannot fill holes in the source or claim
+    /// only part of an indivisible source token.
+    pub(crate) fn contiguous_span(&self, line: usize, bytes: Range<usize>) -> Option<SourceSpan> {
+        self.mapped_span(line, bytes, true)
+    }
+
+    pub(crate) fn protected(&self, line: usize, bytes: &Range<usize>) -> bool {
+        self.protected.get(&line).is_some_and(|runs| {
+            runs.iter()
+                .any(|r| r.start < bytes.end && bytes.start < r.end)
+        })
+    }
+
+    fn mapped_span(&self, line: usize, bytes: Range<usize>, strict: bool) -> Option<SourceSpan> {
         let runs = self.lines.get(line)?;
         let first = runs.partition_point(|run| run.display.end <= bytes.start);
         let mut mapped: Option<SourceSpan> = None;
         let mut next = bytes.start;
-        for run in &runs[first..] {
+        for (i, run) in runs.iter().enumerate().skip(first) {
             if run.display.start > next {
                 break;
             }
@@ -198,16 +221,31 @@ impl SourceMap {
             if end <= next {
                 continue;
             }
+            if strict
+                && runs
+                    .get(i + 1)
+                    .is_some_and(|other| other.display.start < end)
+            {
+                return None;
+            }
             let source = if run.literal {
                 (run.source.start + next - run.display.start)
                     ..(run.source.start + end - run.display.start)
             } else {
+                // Expanded tabs are one source grapheme, even when wrapped.
+                let tab = run.display.len() == 4 && run.source.len() == 1;
+                if strict && !tab && (next != run.display.start || end != run.display.end) {
+                    return None;
+                }
                 run.source.clone()
             };
             let span = SourceSpan {
                 start: self.original(source.start),
                 end: self.original(source.end),
             };
+            if strict && mapped.is_some_and(|left| left.end != span.start) {
+                return None;
+            }
             mapped = Some(mapped.map_or(span, |left| left.cover(span)));
             next = end;
             if next == bytes.end {
@@ -233,6 +271,19 @@ pub(super) fn borrowed_range(source: &str, value: &CowStr<'_>) -> Option<Range<u
     (end <= source.len()).then_some(start..end)
 }
 
+/// A borrowed parser slice may start just after the escaping backslash.
+pub(super) fn escaped_punctuation(source: &str, start: usize) -> bool {
+    let bytes = source.as_bytes();
+    bytes.get(start).is_some_and(u8::is_ascii_punctuation)
+        && bytes[..start]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            % 2
+            == 1
+}
+
 pub(super) fn map_text(
     map: &mut SourceMap,
     row: usize,
@@ -251,6 +302,7 @@ pub(super) fn map_text(
             .is_some_and(u8::is_ascii_punctuation)
     {
         map.literal(row, byte, value, raw.start + 1);
+        map.protect(row, byte..byte + normalized_len(value));
     } else if syntax.starts_with('&')
         && syntax.ends_with(';')
         && syntax[1..syntax.len() - 1]
@@ -436,13 +488,20 @@ pub(super) fn map_code(
         && raw.end <= range.end
     {
         map.literal(row, byte, value, raw.start);
+        if in_table && value.starts_with('|') && escaped_punctuation(source, raw.start) {
+            map.protect(row, byte..byte + 1);
+        }
         return Some(Vec::new());
     }
     let runs = code_source_runs(value, source, range, containers, in_table)?;
     let mut anchors = Vec::new();
     for (display, raw) in runs {
         let offset = normalized_len(&value[..display.start]);
-        map.literal(row, byte + offset, &value[display], raw.start);
+        let part = &value[display];
+        map.literal(row, byte + offset, part, raw.start);
+        if in_table && part == "|" && escaped_punctuation(source, raw.start) {
+            map.protect(row, byte + offset..byte + offset + 1);
+        }
         anchors.push((raw.start, offset));
     }
     Some(anchors)
@@ -556,6 +615,9 @@ pub(super) fn map_destination(
         && raw.end <= range.end
     {
         map.literal(row, byte, value, raw.start);
+        if escaped_punctuation(source, raw.start) {
+            map.protect(row, byte..byte + 1);
+        }
         return;
     }
 
@@ -581,6 +643,10 @@ pub(super) fn map_destination(
                 &source[piece.source.clone()],
                 piece.source.start,
             );
+            if escaped_punctuation(source, piece.source.start) {
+                let start = byte + piece.display.start;
+                map.protect(row, start..start + 1);
+            }
         } else {
             map.atomic(
                 row,

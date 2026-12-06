@@ -6,7 +6,10 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::app::{Action, Direction, Mode, Motion};
+use crate::app::{
+    Action, Direction, Mode, Motion,
+    edit::{CaretMotion, InsertKind},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeymapMode {
@@ -16,13 +19,14 @@ pub enum KeymapMode {
     Search,
 }
 
-impl From<Mode> for KeymapMode {
-    fn from(mode: Mode) -> Self {
+impl KeymapMode {
+    fn for_view(mode: Mode) -> Option<Self> {
         match mode {
-            Mode::Normal => Self::Normal,
-            Mode::Visual => Self::Visual,
-            Mode::Command => Self::Command,
-            Mode::Search(_) => Self::Search,
+            Mode::Normal => Some(Self::Normal),
+            Mode::Visual => Some(Self::Visual),
+            Mode::Command => Some(Self::Command),
+            Mode::Search(_) => Some(Self::Search),
+            Mode::Insert => None,
         }
     }
 }
@@ -100,6 +104,32 @@ use KeyCode::{Char, Down, Esc, F, Left, PageDown, PageUp, Right, Up};
 
 const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
     (
+        &[Chord::plain(Char('i'))],
+        Action::StartInsert(InsertKind::Before),
+    ),
+    (
+        &[Chord::plain(Char('a'))],
+        Action::StartInsert(InsertKind::After),
+    ),
+    (
+        &[Chord::plain(Char('I'))],
+        Action::StartInsert(InsertKind::FirstNonblank),
+    ),
+    (
+        &[Chord::plain(Char('A'))],
+        Action::StartInsert(InsertKind::LineEnd),
+    ),
+    (
+        &[Chord::plain(Char('o'))],
+        Action::StartInsert(InsertKind::OpenBelow),
+    ),
+    (
+        &[Chord::plain(Char('O'))],
+        Action::StartInsert(InsertKind::OpenAbove),
+    ),
+    (&[Chord::plain(Char('x'))], Action::DeleteSource),
+    (&[Chord::plain(Char('u'))], Action::UndoEdit),
+    (
         &[Chord::plain(Char('h'))],
         Action::Move(Motion::CharacterLeft),
     ),
@@ -143,8 +173,10 @@ const MARKDOWN_BODY_BINDINGS: &[(&[Chord], Action)] = &[
     ),
 ];
 
-const MARKDOWN_VISUAL_BINDINGS: &[(&[Chord], Action)] =
-    &[(&[Chord::plain(Char('y'))], Action::CopyVisual)];
+const MARKDOWN_VISUAL_BINDINGS: &[(&[Chord], Action)] = &[
+    (&[Chord::plain(Char('y'))], Action::CopyVisual),
+    (&[Chord::plain(Char('x'))], Action::DeleteSource),
+];
 
 const VISUAL_BINDINGS: &[(&[Chord], Action)] = &[
     (
@@ -480,7 +512,12 @@ impl Input {
             self.reset();
             self.mode = Some(mode);
         }
-        let mode = KeymapMode::from(mode);
+        let Some(mode) = KeymapMode::for_view(mode) else {
+            return insert_key(Chord::from(key)).map(|action| Dispatch {
+                action: InputAction::Builtin(action),
+                replay: Vec::new(),
+            });
+        };
         if let Some(mut dispatch) = self.expire_at(now) {
             dispatch.replay.push(key);
             return Some(dispatch);
@@ -531,6 +568,22 @@ impl Input {
             self.pending.clear();
         }
         None
+    }
+}
+
+fn insert_key(key: Chord) -> Option<Action> {
+    if !key.unmodified() {
+        return None;
+    }
+    match key.code {
+        Left => Some(Action::InsertMove(CaretMotion::Left)),
+        Right => Some(Action::InsertMove(CaretMotion::Right)),
+        Up => Some(Action::InsertMove(CaretMotion::Up)),
+        Down => Some(Action::InsertMove(CaretMotion::Down)),
+        KeyCode::Home => Some(Action::InsertMove(CaretMotion::LineStart)),
+        KeyCode::End => Some(Action::InsertMove(CaretMotion::LineEnd)),
+        KeyCode::Tab => Some(Action::Insert('\t')),
+        _ => prompt_key(key),
     }
 }
 
@@ -876,7 +929,7 @@ mod tests {
                     input.dispatch_at(key, mode, false, keymap, start)
                 };
 
-                keymap.register(mode.into(), sequence, 1, None)?;
+                keymap.register(KeymapMode::for_view(mode).unwrap(), sequence, 1, None)?;
                 assert_eq!(press(&mut input, &keymap, ch), None);
                 assert_eq!(
                     input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
@@ -888,7 +941,12 @@ mod tests {
                     Some(lua(1)),
                 );
 
-                keymap.register(mode.into(), &ch.to_string(), 2, None)?;
+                keymap.register(
+                    KeymapMode::for_view(mode).unwrap(),
+                    &ch.to_string(),
+                    2,
+                    None,
+                )?;
                 assert_eq!(press(&mut input, &keymap, ch), None);
                 assert_eq!(
                     input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
@@ -1067,13 +1125,14 @@ mod tests {
     #[test]
     fn failed_prefix_recovers_complete_mappings_in_its_suffix() -> Result<(), String> {
         let mut keymap = Keymap::default();
-        keymap.register(KeymapMode::Normal, "xggl", 1, None)?;
+        // This case needs a pure prefix (no executable fallback on its first key).
+        keymap.register(KeymapMode::Normal, "zggl", 1, None)?;
         keymap.register(KeymapMode::Normal, "g:foo", 2, None)?;
         let start = Instant::now();
         for (prefix, unmatched, kind, action) in [
-            ("xgg", 'j', KeyEventKind::Press, Action::Move(Motion::Start)),
+            ("zgg", 'j', KeyEventKind::Press, Action::Move(Motion::Start)),
             (
-                "xgg",
+                "zgg",
                 'j',
                 KeyEventKind::Repeat,
                 Action::Move(Motion::Start),

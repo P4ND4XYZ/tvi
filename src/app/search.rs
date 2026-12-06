@@ -149,6 +149,17 @@ fn find(query: &str, kind: MatchKind, text: &str, rows: &impl super::ViewRows) -
 }
 
 impl Search {
+    pub(super) fn invalidate_offsets(&mut self) {
+        if !self.query.is_empty() {
+            self.pending_target = self
+                .pending_target
+                .or_else(|| self.current().map(|hit| hit.anchor))
+                .or(Some(0));
+            self.matches.clear();
+            self.selected = None;
+        }
+    }
+
     fn find(&self, text: &str, rows: &impl super::ViewRows) -> Vec<TextHit> {
         find(&self.query, self.kind, text, rows)
     }

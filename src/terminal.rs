@@ -6,7 +6,7 @@ use std::{
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyEvent},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -216,6 +216,12 @@ pub fn with_screen(run: impl FnOnce(&mut Screen, &mut Input) -> io::Result<()>) 
             "exit",
         )?;
         let mut input = Input::new();
+        check(
+            input.enable_paste(),
+            "enable_paste",
+            Some(input.image_mode()),
+            "exit",
+        )?;
         #[cfg(unix)]
         {
             input.shutdown = Some(shutdown.flag());
@@ -247,19 +253,25 @@ pub fn with_screen(run: impl FnOnce(&mut Screen, &mut Input) -> io::Result<()>) 
 }
 
 pub struct Input {
+    bracketed_paste: bool,
     #[cfg(unix)]
     shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(windows)]
     console: Option<windows::ConsoleInput>,
+    #[cfg(windows)]
+    native_keys: windows::ApprovalKeys,
 }
 
 impl Input {
     fn new() -> Self {
         let input = Self {
+            bracketed_paste: false,
             #[cfg(unix)]
             shutdown: None,
             #[cfg(windows)]
             console: windows::ConsoleInput::probe(),
+            #[cfg(windows)]
+            native_keys: windows::ApprovalKeys::default(),
         };
         let mode = input.image_mode();
         let reason = match mode {
@@ -302,8 +314,14 @@ impl Input {
         CellSizeStatus::Ready // The geometry check reports unsupported Kitty/platform.
     }
 
-    pub fn poll_key(&mut self) -> io::Result<Option<KeyEvent>> {
-        self.poll_key_for(Duration::from_millis(100))
+    fn enable_paste(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.console.is_none() {
+            // The native console backend does not decode bracketed VT input.
+            return Ok(());
+        }
+        self.bracketed_paste = true;
+        execute!(io::stdout(), EnableBracketedPaste)
     }
 
     pub fn exit_requested(&self) -> bool {
@@ -319,19 +337,93 @@ impl Input {
         }
     }
 
-    pub fn poll_key_for(&mut self, timeout: Duration) -> io::Result<Option<KeyEvent>> {
+    // PDF startup only consumes its cancellation keys.
+    pub fn poll_key(&mut self) -> io::Result<Option<crossterm::event::KeyEvent>> {
+        Ok(
+            match self.read_input(InputRead::Wait(Duration::from_millis(100)))? {
+                BufferedInput::Event(Event::Key(key)) => Some(key),
+                _ => None,
+            },
+        )
+    }
+
+    pub(crate) fn read_input(&mut self, request: InputRead) -> io::Result<BufferedInput> {
         let mode = Some(self.image_mode());
         #[cfg(windows)]
         if let Some(console) = &mut self.console {
-            return check(console.poll_key(timeout), "input", mode, "exit");
+            return check(console.read_input(request), "input", mode, "exit");
         }
-        let key = poll_key(timeout);
+        let mut event = read_event(request.timeout());
+        if matches!(request, InputRead::Buffered) && matches!(event, Ok(BufferedInput::Empty)) {
+            // Some console records don't produce a crossterm Event. A zero-time
+            // read can return None after consuming only such a record.
+            #[cfg(windows)]
+            let pending = windows::input_pending();
+            #[cfg(unix)]
+            let pending = unix::input_pending();
+            event = pending.map(|pending| {
+                if pending {
+                    BufferedInput::Pending
+                } else {
+                    BufferedInput::Empty
+                }
+            });
+        }
         if self.exit_requested() {
-            return Ok(None);
+            return Ok(BufferedInput::Empty);
         }
-        check(key, "input", mode, "exit")
+        #[cfg(windows)]
+        let event = event.map(|input| self.native_keys.classify(input));
+        check(event, "input", mode, "exit")
     }
 }
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        if self.bracketed_paste {
+            drop(check(
+                execute!(io::stdout(), DisableBracketedPaste),
+                "disable_paste",
+                Some(self.image_mode()),
+                "restore",
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InputRead {
+    Buffered,
+    Wait(Duration),
+}
+
+impl InputRead {
+    fn timeout(self) -> Duration {
+        match self {
+            // Crossterm's Unix tty backend skips even its internal buffered
+            // events with a zero timeout; use the smallest positive poll.
+            #[cfg(unix)]
+            Self::Buffered => Duration::from_millis(1),
+            #[cfg(windows)]
+            Self::Buffered => Duration::ZERO,
+            Self::Wait(timeout) => timeout,
+        }
+    }
+}
+
+pub(crate) enum BufferedInput {
+    Empty,
+    Pending,
+    Event(Event),
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn queued_vt_events(chunks: &[&str]) -> std::collections::VecDeque<Event> {
+    windows::queued_events(chunks)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) use windows::VtTestInput;
 
 #[cfg(all(test, windows))]
 #[test]
@@ -356,14 +448,14 @@ fn truecolor_without_kitty_uses_text() {
     );
 }
 
-fn poll_key(timeout: Duration) -> io::Result<Option<KeyEvent>> {
+fn read_event(timeout: Duration) -> io::Result<BufferedInput> {
     // Resize が配送されない端末でも、呼び出し元が定期的に寸法を確認できるようにする。
     if !event::poll(timeout)? {
-        return Ok(None);
+        return Ok(BufferedInput::Empty);
     }
     Ok(match event::read()? {
-        Event::Key(key) => Some(key),
-        _ => None,
+        event @ (Event::Key(_) | Event::Paste(_)) => BufferedInput::Event(event),
+        _ => BufferedInput::Pending,
     })
 }
 
@@ -386,23 +478,63 @@ fn report_console_error(operation: &'static str, mode: Option<ImageMode>, action
 mod windows {
     use std::{collections::VecDeque, thread, time::Instant};
 
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use windows_sys::Win32::{
         Foundation::{HANDLE, INVALID_HANDLE_VALUE},
         System::Console::{
             ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-            GetStdHandle, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+            GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT,
+            PeekConsoleInputW, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            SetConsoleMode,
         },
     };
 
     use super::{
-        CellSizeStatus, Duration, ImageMode, IsTerminal, KeyEvent, Write, io, next_image_id,
+        BufferedInput, CellSizeStatus, Duration, Event, ImageMode, InputRead, IsTerminal, Write,
+        io, next_image_id,
     };
 
     const CELL_QUERY: &str = "\x1b[16t";
     const PROBE_BUDGET: Duration = Duration::from_millis(160);
     const ESCAPE_WAIT: Duration = Duration::from_millis(25);
+
+    pub(super) fn input_pending() -> io::Result<bool> {
+        let mut count = 0;
+        // SAFETY: the current console handle is borrowed; count is a writable u32.
+        if unsafe { GetNumberOfConsoleInputEvents(GetStdHandle(STD_INPUT_HANDLE), &raw mut count) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(count != 0)
+    }
+
+    #[derive(Default)]
+    pub(super) struct ApprovalKeys(u8);
+
+    impl ApprovalKeys {
+        // crossterm's native Windows parser reports key-up but calls repeated
+        // key-downs Press. VT characters bypass this release-based tracking.
+        pub(super) fn classify(&mut self, input: BufferedInput) -> BufferedInput {
+            let BufferedInput::Event(Event::Key(mut key)) = input else {
+                return input;
+            };
+            let bit = match key.code {
+                KeyCode::Char('l' | 'L') => 1,
+                KeyCode::Char('o' | 'O') => 2,
+                _ => return input,
+            };
+            if key.kind == KeyEventKind::Release {
+                self.0 &= !bit;
+            } else {
+                if self.0 & bit != 0 {
+                    key.kind = KeyEventKind::Repeat;
+                }
+                self.0 |= bit;
+            }
+            BufferedInput::Event(Event::Key(key))
+        }
+    }
 
     pub(super) struct ConsoleInput {
         input: HANDLE,
@@ -418,7 +550,8 @@ mod windows {
         resize_pending: bool,
         resize_unconfirmed: bool,
         parser: VtInput,
-        keys: VecDeque<KeyEvent>,
+        native_keys: ApprovalKeys,
+        keys: VecDeque<Event>,
     }
 
     impl ConsoleInput {
@@ -484,6 +617,7 @@ mod windows {
                 resize_pending: false,
                 resize_unconfirmed: false,
                 parser: VtInput::default(),
+                native_keys: ApprovalKeys::default(),
                 keys: VecDeque::new(),
             };
             // Even on partial write or timeout keep the demultiplexer alive: a response may
@@ -493,10 +627,14 @@ mod windows {
             ));
             if super::check(sent, "kitty_query", None, "fallback").is_ok() {
                 while Instant::now() < deadline && console.image_mode().is_none() {
-                    if super::check(console.pump(deadline), "kitty_reply", None, "fallback")
-                        .is_err()
-                    {
-                        break;
+                    match super::check(console.pump(), "kitty_reply", None, "fallback") {
+                        Ok(true) => {}
+                        Ok(false) => thread::sleep(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(4)),
+                        ),
+                        Err(_) => break,
                     }
                 }
             }
@@ -556,24 +694,34 @@ mod windows {
             }
         }
 
-        pub(super) fn poll_key(&mut self, timeout: Duration) -> io::Result<Option<KeyEvent>> {
-            let end = Instant::now() + timeout;
+        pub(super) fn read_input(&mut self, request: InputRead) -> io::Result<BufferedInput> {
+            let end = Instant::now() + request.timeout();
             loop {
-                if let Some(key) = self.keys.pop_front() {
-                    return Ok(Some(key));
-                }
-                if Instant::now() >= end {
-                    return Ok(None);
+                if let Some(event) = self.keys.pop_front() {
+                    return Ok(BufferedInput::Event(event));
                 }
                 let mode = self.image_mode();
-                self.pump(end)?;
+                let consumed = self.pump()?;
+                if matches!(request, InputRead::Buffered) {
+                    return Ok(self.parser.buffered(&mut self.keys, consumed));
+                }
+                if let Some(event) = self.keys.pop_front() {
+                    return Ok(BufferedInput::Event(event));
+                }
                 if self.image_mode() != mode {
-                    return Ok(None);
+                    return Ok(BufferedInput::Pending);
+                }
+                let now = Instant::now();
+                if now >= end {
+                    return Ok(BufferedInput::Empty);
+                }
+                if !consumed {
+                    thread::sleep((end - now).min(Duration::from_millis(4)));
                 }
             }
         }
 
-        fn pump(&mut self, deadline: Instant) -> io::Result<()> {
+        fn pump(&mut self) -> io::Result<bool> {
             let now = Instant::now();
             self.send_resize_if_due(now);
             // Peek, then consume only one record. crossterm's zero-time poll handles the
@@ -588,15 +736,7 @@ mod windows {
                 // ConPTY queues a raw string as adjacent records. Do not treat time
                 // spent processing already queued records as a gap in that string.
                 self.parser.expire(now, &mut self.keys);
-                if !self.keys.is_empty() {
-                    return Ok(());
-                }
-                thread::sleep(
-                    deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(4)),
-                );
-                return Ok(());
+                return Ok(false);
             }
             if let Some(unit) = vt_unit(&record) {
                 // SAFETY: sole reader in the foreground app; peek confirmed one record is
@@ -608,11 +748,14 @@ mod windows {
                 if let Some(reply) = self.parser.push(unit, now, &mut self.keys) {
                     self.accept_reply(reply, now);
                 }
-            } else if let Some(key) = super::poll_key(Duration::ZERO)? {
+            } else if let BufferedInput::Event(event) = self
+                .native_keys
+                .classify(super::read_event(Duration::ZERO)?)
+            {
                 self.parser.flush_escape(&mut self.keys);
-                self.keys.push_back(key);
+                self.keys.push_back(event);
             }
-            Ok(())
+            Ok(true)
         }
 
         fn accept_reply(&mut self, reply: Reply, now: Instant) {
@@ -723,16 +866,41 @@ mod windows {
             st: bool,
             overflow: bool,
         },
+        Paste {
+            text: String,
+            suffix: usize,
+        },
     }
 
     #[derive(Default)]
     struct VtInput {
         sequence: Sequence,
         surrogate: Option<u16>,
+        late_paste_start: Option<usize>,
     }
 
     impl VtInput {
-        fn expire(&mut self, now: Instant, keys: &mut VecDeque<KeyEvent>) {
+        fn buffered(&self, keys: &mut VecDeque<Event>, consumed: bool) -> BufferedInput {
+            if let Some(event) = keys.pop_front() {
+                BufferedInput::Event(event)
+            } else if consumed || self.waiting_for_input() {
+                BufferedInput::Pending
+            } else {
+                BufferedInput::Empty
+            }
+        }
+
+        fn waiting_for_input(&self) -> bool {
+            self.surrogate.is_some()
+                || self.late_paste_start.is_some_and(|matched| matched != 0)
+                || matches!(
+                    self.sequence,
+                    Sequence::Escape(_) | Sequence::ApcStart(_) | Sequence::Paste { .. }
+                )
+                || matches!(&self.sequence, Sequence::Csi { body, ss3: false, .. } if "200".starts_with(body))
+        }
+
+        fn expire(&mut self, now: Instant, keys: &mut VecDeque<Event>) {
             match &self.sequence {
                 Sequence::Escape(at) | Sequence::ApcStart(at) if now - *at >= ESCAPE_WAIT => {
                     self.flush_escape(keys);
@@ -741,7 +909,8 @@ mod windows {
                 // or `CSI 6;` arrives, keep consuming the frame even past that deadline.
                 // `CSI 6;` can also begin a modified PageDown; the final byte decides.
                 Sequence::Csi { body, ss3, since }
-                    if (*ss3 || !body.starts_with("6;")) && now - *since >= PROBE_BUDGET =>
+                    if (*ss3 || (!body.starts_with("6;") && !"200".starts_with(body)))
+                        && now - *since >= PROBE_BUDGET =>
                 {
                     self.sequence = Sequence::Ground;
                 }
@@ -749,21 +918,21 @@ mod windows {
             }
         }
 
-        fn flush_escape(&mut self, keys: &mut VecDeque<KeyEvent>) {
+        fn flush_escape(&mut self, keys: &mut VecDeque<Event>) {
             match self.sequence {
-                Sequence::Escape(_) => push_char(keys, '\x1b', KeyModifiers::NONE),
+                Sequence::Escape(_) => {
+                    push_char(keys, '\x1b', KeyModifiers::NONE);
+                    // A lone Esc may cancel safely, but its later paste tail
+                    // must still be framed and never become individual keys.
+                    self.late_paste_start = Some(0);
+                }
                 Sequence::ApcStart(_) => push_char(keys, '_', KeyModifiers::ALT),
                 _ => return,
             }
             self.sequence = Sequence::Ground;
         }
 
-        fn push(
-            &mut self,
-            unit: u16,
-            now: Instant,
-            keys: &mut VecDeque<KeyEvent>,
-        ) -> Option<Reply> {
+        fn push(&mut self, unit: u16, now: Instant, keys: &mut VecDeque<Event>) -> Option<Reply> {
             if (0xd800..=0xdbff).contains(&unit) {
                 self.surrogate = Some(unit);
                 return None;
@@ -776,7 +945,42 @@ mod windows {
             } else {
                 char::from_u32(u32::from(unit))?
             };
+            if let Some(matched) = self.late_paste_start.take() {
+                const TAIL: &[u8] = b"[200~";
+                if ch == char::from(TAIL[matched]) {
+                    if matched + 1 == TAIL.len() {
+                        self.sequence = Sequence::Paste {
+                            text: String::new(),
+                            suffix: 0,
+                        };
+                    } else {
+                        self.late_paste_start = Some(matched + 1);
+                    }
+                    return None;
+                }
+                for previous in &TAIL[..matched] {
+                    push_char(keys, char::from(*previous), KeyModifiers::NONE);
+                }
+            }
             match &mut self.sequence {
+                Sequence::Paste { text, suffix } => {
+                    const END: &[u8] = b"\x1b[201~";
+                    if u32::from(ch) == u32::from(END[*suffix]) {
+                        *suffix += 1;
+                        if *suffix == END.len() {
+                            keys.push_back(Event::Paste(std::mem::take(text)));
+                            self.sequence = Sequence::Ground;
+                        }
+                    } else {
+                        text.extend(END[..*suffix].iter().copied().map(char::from));
+                        if ch == '\x1b' {
+                            *suffix = 1;
+                        } else {
+                            text.push(ch);
+                            *suffix = 0;
+                        }
+                    }
+                }
                 Sequence::ApcStart(_) => {
                     if ch == 'G' {
                         self.sequence = Sequence::Apc {
@@ -804,9 +1008,16 @@ mod windows {
                 }
                 Sequence::Csi { body, ss3, .. } => {
                     if ('@'..='~').contains(&ch) {
+                        if !*ss3 && ch == '~' && body == "200" {
+                            self.sequence = Sequence::Paste {
+                                text: String::new(),
+                                suffix: 0,
+                            };
+                            return None;
+                        }
                         let reply = (!*ss3 && ch == 't').then(|| cell_reply(body)).flatten();
                         if let Some(key) = vt_special(body, ch) {
-                            keys.push_back(key);
+                            keys.push_back(Event::Key(key));
                         }
                         self.sequence = Sequence::Ground;
                         return reply;
@@ -874,7 +1085,7 @@ mod windows {
         ((1..=128).contains(&h) && (1..=96).contains(&w)).then_some(Reply::Cell(w, h))
     }
 
-    fn push_char(keys: &mut VecDeque<KeyEvent>, ch: char, mut modifiers: KeyModifiers) {
+    fn push_char(keys: &mut VecDeque<Event>, ch: char, mut modifiers: KeyModifiers) {
         let code = match ch {
             '\x1b' => KeyCode::Esc,
             '\x08' | '\x7f' => KeyCode::Backspace,
@@ -891,7 +1102,43 @@ mod windows {
                 KeyCode::Char(ch)
             }
         };
-        keys.push_back(KeyEvent::new(code, modifiers));
+        keys.push_back(Event::Key(KeyEvent::new(code, modifiers)));
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    pub(crate) struct VtTestInput {
+        input: VtInput,
+        events: VecDeque<Event>,
+    }
+
+    #[cfg(test)]
+    impl VtTestInput {
+        pub(crate) fn feed(&mut self, now: Instant, chunk: &str) {
+            for unit in chunk.encode_utf16() {
+                self.input.push(unit, now, &mut self.events);
+            }
+        }
+
+        pub(crate) fn read(&mut self, now: Instant, request: InputRead) -> BufferedInput {
+            self.input.expire(now, &mut self.events);
+            match request {
+                InputRead::Buffered => self.input.buffered(&mut self.events, false),
+                InputRead::Wait(_) => self
+                    .events
+                    .pop_front()
+                    .map_or(BufferedInput::Empty, BufferedInput::Event),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_events(chunks: &[&str]) -> VecDeque<Event> {
+        let (mut input, mut events) = (VtInput::default(), VecDeque::new());
+        for unit in chunks.iter().flat_map(|chunk| chunk.encode_utf16()) {
+            input.push(unit, Instant::now(), &mut events);
+        }
+        events
     }
 
     #[cfg(test)]
@@ -900,7 +1147,7 @@ mod windows {
 
         fn feed(
             input: &mut VtInput,
-            keys: &mut VecDeque<KeyEvent>,
+            keys: &mut VecDeque<Event>,
             at: Instant,
             bytes: &str,
         ) -> Vec<Reply> {
@@ -925,9 +1172,34 @@ mod windows {
                 [Reply::Kitty(31), Reply::Cell(8, 16)]
             );
             assert_eq!(
-                keys.into_iter().map(|key| key.code).collect::<Vec<_>>(),
+                keys.into_iter()
+                    .filter_map(|event| match event {
+                        Event::Key(key) => Some(key.code),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
                 [KeyCode::Char('j'), KeyCode::Up, KeyCode::Char('k')]
             );
+        }
+
+        #[test]
+        fn native_approval_key_requires_release_between_presses() {
+            let mut keys = ApprovalKeys::default();
+            let mut classify = |kind| {
+                let input = BufferedInput::Event(Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('l'),
+                    KeyModifiers::NONE,
+                    kind,
+                )));
+                match keys.classify(input) {
+                    BufferedInput::Event(Event::Key(key)) => key.kind,
+                    _ => panic!("expected classified key"),
+                }
+            };
+            assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
+            assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Repeat);
+            assert_eq!(classify(KeyEventKind::Release), KeyEventKind::Release);
+            assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
         }
 
         #[test]
@@ -945,7 +1217,10 @@ mod windows {
                 assert_eq!(feed(&mut input, &mut keys, late, suffix), [expected]);
                 assert_eq!(
                     keys,
-                    [KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)]
+                    [Event::Key(KeyEvent::new(
+                        KeyCode::Char('j'),
+                        KeyModifiers::NONE
+                    ))]
                 );
             }
         }
@@ -956,7 +1231,10 @@ mod windows {
             let now = Instant::now();
             assert!(feed(&mut input, &mut keys, now, "\x1b").is_empty());
             input.expire(now + ESCAPE_WAIT, &mut keys);
-            assert_eq!(keys, [KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]);
+            assert_eq!(
+                keys,
+                [Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))]
+            );
         }
 
         #[test]
@@ -977,6 +1255,7 @@ mod windows {
                 resize_pending: false,
                 resize_unconfirmed: false,
                 parser: VtInput::default(),
+                native_keys: ApprovalKeys::default(),
                 keys: VecDeque::new(),
             });
             console.accept_reply(Reply::Cell(10, 24), end);
@@ -1019,6 +1298,7 @@ mod windows {
                 resize_pending: false,
                 resize_unconfirmed: false,
                 parser: VtInput::default(),
+                native_keys: ApprovalKeys::default(),
                 keys: VecDeque::new(),
             });
             let start = |c: &mut ConsoleInput, at| {

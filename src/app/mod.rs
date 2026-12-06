@@ -1,6 +1,8 @@
 mod command;
 mod cursor;
 mod document;
+pub(crate) mod edit;
+mod editing;
 mod search;
 #[cfg(test)]
 mod test_support;
@@ -20,10 +22,23 @@ pub use document::{Document, DocumentLink};
 pub use search::{Direction, TextHit};
 pub(crate) use search::{PdfSearch, PreparedSearch, SearchQuery};
 
+const UNSAVED_QUIT: &str = "Unsaved changes. Use :w to save or :q! to quit without saving.";
+
+pub(crate) enum FileCommand {
+    Write,
+    Reload,
+}
+
+pub(crate) enum CommandRequest {
+    File(FileCommand),
+    Lua(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Visual,
+    Insert,
     Command,
     Search(Direction),
 }
@@ -60,6 +75,10 @@ pub enum Action {
     StartVisual,
     StartVisualLine,
     CopyVisual,
+    StartInsert(edit::InsertKind),
+    InsertMove(edit::CaretMotion),
+    DeleteSource,
+    UndoEdit,
     StartCommand,
     StartSearch(Direction),
     SearchAtCursor(Direction),
@@ -76,6 +95,8 @@ pub struct App {
     document: Document,
     // Unlike Document::id, this changes on history restore, not on reload.
     display_epoch: u64,
+    edit_revision: u64,
+    edited_position: Option<usize>,
     history: Vec<HistoryEntry>,
     mode: Mode,
     prompt: String,
@@ -128,6 +149,11 @@ pub trait ViewRows {
     }
 
     fn cursor_grid(&self) -> Option<&CursorGrid> {
+        None
+    }
+
+    /// A displayed row's original line anchor, independent of any text cell.
+    fn source_line_anchor_at(&self, _row: usize) -> Option<usize> {
         None
     }
 
@@ -293,6 +319,8 @@ impl App {
         Self {
             document,
             display_epoch: 0,
+            edit_revision: 0,
+            edited_position: None,
             history: Vec::new(),
             mode: Mode::Normal,
             prompt: String::new(),
@@ -366,10 +394,16 @@ impl App {
     fn replace_document_content(&mut self, mut document: Document) {
         document.inherit_search(&mut self.document);
         self.document = document;
+        self.edited_position = None;
         self.cursor = cursor::Cursor::default();
     }
 
     pub fn open_document(&mut self, document: Document) {
+        if self.check_document_departure().is_err() {
+            return;
+        }
+        self.finish_source_insert();
+        self.edited_position = None;
         self.detach_comparison();
         self.display_epoch += 1;
         self.document.freeze_for_history();
@@ -385,6 +419,9 @@ impl App {
     }
 
     pub fn reset_to_initial_document(&mut self) {
+        if self.check_document_departure().is_err() {
+            return;
+        }
         let initial = self.history.drain(..).next();
         if let Some(mut entry) = initial {
             entry.document.reset_search();
@@ -401,10 +438,14 @@ impl App {
     }
 
     pub(crate) fn jump_back(&mut self) {
+        if self.check_document_departure().is_err() {
+            return;
+        }
         if let Some(entry) = self.history.pop() {
             self.detach_comparison();
             self.display_epoch += 1;
             self.document = entry.document;
+            self.edited_position = None;
             self.viewport = Viewport {
                 anchor: entry.anchor,
                 ..Viewport::default()
@@ -471,10 +512,20 @@ impl App {
     }
 
     pub fn reflow(&mut self, rows: &impl ViewRows, height: usize) {
+        if self.mode == Mode::Insert {
+            return;
+        }
         if let Some(md) = self.document.markdown_mut() {
             md.search_mut().refresh_layout(rows);
         }
         self.viewport.reflow(rows, height);
+        if height != 0
+            && let Some(grid) = rows.cursor_grid()
+            && let Some(at) = self.edited_position.take()
+            && let Some(cell) = grid.nearest_source(at)
+        {
+            self.place_edited_cursor(rows, cell);
+        }
         self.resolve_diff_origin(rows);
         self.apply_diff_navigation(rows);
         if !self.viewport.follows_diff_change() && !self.diff_cursor_detached() {
@@ -508,6 +559,9 @@ impl App {
             if action == Action::Cancel {
                 self.help = false;
             }
+            return;
+        }
+        if self.apply_source_action(action, rows) {
             return;
         }
         let previous = (self.viewport.anchor, self.viewport.diff_anchor);
@@ -580,11 +634,13 @@ impl App {
                 self.prompt.clear();
                 self.mode = Mode::Normal;
             }
-            (Mode::Command, Action::Submit) => {
-                if self.submit_command().is_some() {
-                    self.unknown_command();
+            (Mode::Command, Action::Submit) => match self.submit_command() {
+                Some(CommandRequest::Lua(_)) => self.unknown_command(),
+                Some(CommandRequest::File(_)) => {
+                    self.refuse_read_only_edit();
                 }
-            }
+                None => {}
+            },
             (Mode::Search(direction), Action::Submit) => {
                 let query = self.finish_search_input();
                 self.notice =
@@ -677,16 +733,19 @@ impl App {
         self.notice = None;
     }
 
-    /// Execute a built-in command, or return the unhandled input to the caller.
-    pub(crate) fn submit_command(&mut self) -> Option<String> {
+    /// Execute an app command, or return a request for the session.
+    pub(crate) fn submit_command(&mut self) -> Option<CommandRequest> {
         debug_assert_eq!(self.mode, Mode::Command);
         self.mode = Mode::Normal;
         let input = std::mem::take(&mut self.prompt);
         match command::parse(&input) {
-            Some(Command::Quit) => self.quit = true,
+            Some(Command::Quit) if self.markdown_dirty() => self.set_notice(UNSAVED_QUIT.into()),
+            Some(Command::Quit | Command::ForceQuit) => self.quit = true,
+            Some(Command::Write) => return Some(CommandRequest::File(FileCommand::Write)),
+            Some(Command::Reload) => return Some(CommandRequest::File(FileCommand::Reload)),
             Some(Command::Help) => self.help = true,
             Some(Command::HideHighlights) => self.document.hide_highlights(),
-            None => return Some(input),
+            None => return Some(CommandRequest::Lua(input)),
         }
         None
     }

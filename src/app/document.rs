@@ -10,7 +10,7 @@ mod markdown;
 mod pdf;
 
 use crate::{
-    markdown::{DiagramState, MarkdownResources},
+    markdown::{DiagramState, MarkdownRenderer, MarkdownResources, tui_markdown::TuiMarkdown},
     pdf::Page,
 };
 
@@ -43,6 +43,20 @@ pub struct DocumentLink {
 }
 
 impl Document {
+    pub(super) fn refresh_edited_markdown(&mut self) {
+        let markdown = self.markdown_mut().expect("edited Markdown");
+        let mut resources = TuiMarkdown.resources(markdown.text());
+        let links = std::mem::take(&mut resources.links)
+            .into_iter()
+            .map(|link| DocumentLink {
+                id: next_id(),
+                label: link.label,
+                target: link.target,
+            })
+            .collect();
+        markdown.replace_indexes(resources, links);
+    }
+
     #[cfg(test)]
     pub fn new(
         name: String,

@@ -281,6 +281,7 @@ impl Comparison {
     }
 
     pub(super) fn retire(&mut self) {
+        self.frame_epoch = None;
         self.presentation.set_frame(None);
         self.presentation.job = None;
     }
@@ -371,6 +372,13 @@ impl Session {
         &mut self,
         callback: Result<Option<VcsDiffCallback>, String>,
     ) -> Result<bool, String> {
+        if self.app.markdown_dirty() {
+            return Err(super::edit_files::SAVE_BEFORE_DIFF.into());
+        }
+        self.enforce_confirmation()?;
+        if self.app.mode() == Mode::Insert {
+            return Ok(false);
+        }
         let epoch = self.app.display_epoch();
         self.vcs_diff.depart(epoch);
         if self.vcs_diff.active.is_some()
@@ -481,11 +489,17 @@ impl Session {
         if text == markdown.text() {
             return false;
         }
+        self.install_reloaded_markdown(text);
+        true
+    }
+
+    /// Install bytes after an ordinary Markdown reload succeeds. This also
+    /// resets edit history when the reloaded bytes happen to equal the buffer.
+    pub(super) fn install_reloaded_markdown(&mut self, text: String) {
         let replacement = document_from_markdown(self.app.document_path(), text);
         self.vcs_diff.presentation.job = None;
         self.vcs_diff.presentation.set_frame(None);
         self.replace_watched_markdown(replacement, false);
-        true
     }
 
     fn working_text_changed(&self, text: &Arc<String>) -> bool {

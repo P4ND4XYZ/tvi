@@ -602,6 +602,20 @@ impl ViewRows for Layout<'_> {
         self.cursor.as_ref()
     }
 
+    fn source_line_anchor_at(&self, row: usize) -> Option<usize> {
+        if self.comparison.is_some() || row >= self.rows.len() {
+            return None;
+        }
+        let logical = self
+            .logical_rows
+            .partition_point(|&start| start <= row)
+            .checked_sub(1)?;
+        self.document
+            .as_deref()?
+            .source_map
+            .logical_source_start(logical)
+    }
+
     fn len(&self) -> usize {
         self.rows.len()
     }

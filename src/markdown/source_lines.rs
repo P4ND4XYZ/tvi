@@ -6,8 +6,8 @@ use ratatui::{style::Modifier, text::Text};
 use super::{
     DiagramSource, SourceMap,
     source_map::{
-        CodeContainers, Position, borrowed_range, map_code, map_destination, map_text,
-        normalized_len,
+        CodeContainers, Position, borrowed_range, escaped_punctuation, map_code, map_destination,
+        map_text, normalized_len,
     },
     table::BORDER_MARKER,
     tui_markdown::{CODE_CLOSE, CODE_OPEN, DIAGRAM_FENCE, GENERATED, IMAGE, LINK, QUOTE, parser},
@@ -98,7 +98,12 @@ pub(super) fn collect(
                     display.limit = display.spans.len();
                 }
             }
-            Event::Text(value) | Event::Html(value) => {
+            event @ (Event::Text(_) | Event::Html(_)) => {
+                let (value, html) = match event {
+                    Event::Text(value) => (value, false),
+                    Event::Html(value) => (value, true),
+                    _ => unreachable!(),
+                };
                 let raw = borrowed_range(source, &value)
                     .filter(|raw| range.start <= raw.start && raw.end <= range.end)
                     .unwrap_or_else(|| range.clone());
@@ -114,8 +119,14 @@ pub(super) fn collect(
                         if let Some((row, byte)) = position {
                             if literal_lines {
                                 map.literal(row, byte, part, start);
+                                if escaped_punctuation(source, start) {
+                                    map.protect(row, byte..byte + 1);
+                                }
                             } else if value.as_ref() == part {
                                 map_text(&mut map, row, byte, part, source, raw.clone());
+                            }
+                            if html {
+                                map.protect(row, byte..byte + normalized_len(part));
                             }
                         }
                     }
@@ -160,6 +171,7 @@ pub(super) fn collect(
                     map.mark_row(Some((row, byte)), range.start);
                     if source[range.clone()] == value {
                         map.literal(row, byte, &value, range.start);
+                        map.protect(row, byte..byte + normalized_len(&value));
                     }
                     for (index, (offset, _)) in value.match_indices('\n').enumerate() {
                         let offset = offset + 1;
@@ -185,6 +197,7 @@ pub(super) fn collect(
                     map.mark_row(at, start);
                     if literal && let Some((row, byte)) = at {
                         map.literal(row, byte, part, start);
+                        map.protect(row, byte..byte + normalized_len(part));
                     }
                     start += source_parts.next().map_or(0, str::len);
                 }

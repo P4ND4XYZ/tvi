@@ -9,17 +9,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use ratatui::layout::{Position, Size};
 
 use crate::{
-    app::{Action, App, Direction, Document, Mode, ViewRows},
+    app::{Action, App, CommandRequest, Direction, Document, Mode, ViewRows},
     files,
     logging::{self, Level},
     lua::{DocumentInfo, DocumentKind, FileOpen, Host, LuaLink, Runtime, VcsDiffCallback},
     markdown::{MarkdownRenderer, SourceSpan, tui_markdown::TuiMarkdown},
     pdf::{self as pdf_format, Failure as PdfFailure},
-    terminal::{self, CellSizeStatus, ImageMode, Screen},
+    terminal::{self, BufferedInput, CellSizeStatus, ImageMode, InputRead, Screen},
     ui::{
         self,
         float::{FloatOptions, Floats},
@@ -37,6 +37,7 @@ mod clipboard;
 #[cfg(test)]
 #[path = "ui/tests/diff_view.rs"]
 mod diff_view;
+mod edit_files;
 mod mermaid;
 mod pdf;
 mod vcs_diff;
@@ -60,6 +61,8 @@ struct Session {
     vcs_diff: vcs_diff::Comparison,
     source_scroll: Option<(u64, usize)>,
     drawn_cursor: Option<DrawnCursor>,
+    editor_top: usize,
+    edit_files: edit_files::EditFiles,
     pdf: pdf::Jobs,
     pdf_geometry: Result<PdfGeometry, PdfFailure>,
     pdf_normal_height: u16,
@@ -76,6 +79,7 @@ struct DrawnCursor {
 struct InputQueue {
     input: Input,
     replay: VecDeque<KeyEvent>,
+    resize_paste: Option<String>,
     undecided_key: Option<Instant>,
 }
 
@@ -115,6 +119,8 @@ impl Session {
             vcs_diff: vcs_diff::Comparison::default(),
             source_scroll: None,
             drawn_cursor: None,
+            editor_top: 0,
+            edit_files: edit_files::EditFiles::default(),
             pdf: pdf::Jobs::default(),
             pdf_geometry: pdf::geometry(80, image_mode),
             pdf_normal_height: 24,
@@ -122,6 +128,32 @@ impl Session {
     }
 
     fn apply(&mut self, action: Action, rows: &impl ViewRows, text: &str) {
+        if self.edit_files.ready() {
+            return;
+        }
+        if action == Action::Submit && self.app.mode() == Mode::Command && !self.app.help_open() {
+            if self.submit_command().is_some() {
+                self.app.unknown_command();
+            }
+            return;
+        }
+        if action == Action::JumpBack && self.app.mode() == Mode::Normal && !self.app.help_open() {
+            if self.app.check_document_departure().is_err() {
+                return;
+            }
+            if let Err(notice) = self.enforce_confirmation() {
+                self.app.set_notice(notice);
+                return;
+            }
+        }
+        if matches!(
+            action,
+            Action::StartInsert(_) | Action::DeleteSource | Action::UndoEdit
+        ) && self.vcs_diff.accepting_saved_right()
+        {
+            self.app.refuse_read_only_edit();
+            return;
+        }
         if action == Action::CopyVisual {
             if self.app.mode() == Mode::Visual && !self.app.help_open() {
                 self.copy_visual(rows);
@@ -166,11 +198,87 @@ impl Session {
             return;
         }
         let epoch = self.app.display_epoch();
+        let revision = self.app.edit_revision();
+        let mode = self.app.mode();
+        let was_dirty = self.app.markdown_dirty();
         self.app.apply(action, rows, text);
+        if !was_dirty && self.app.markdown_dirty() {
+            // A navigation queued while clean must not publish after an edit,
+            // even if the user later saves or undoes it before the worker returns.
+            self.pdf.depart(self.app.document_id());
+        }
+        if self.app.edit_revision() != revision {
+            // Closing a comparison can leave a managed ordinary frame. It
+            // and any pending layout work still refer to the previous text.
+            self.vcs_diff.retire();
+            self.clear_markdown();
+            self.drawn_cursor = None;
+        }
+        if mode != Mode::Insert && self.app.mode() == Mode::Insert {
+            self.editor_top = 0;
+            self.sync_mermaid_viewport(None);
+        }
         if self.app.display_epoch() != epoch {
             self.clear_markdown();
             self.vcs_diff.depart(self.app.display_epoch());
         }
+    }
+
+    fn submit_command(&mut self) -> Option<(String, DocumentKind)> {
+        match self.app.submit_command()? {
+            CommandRequest::Lua(input) => Some((input, self.document_kind())),
+            CommandRequest::File(command) => {
+                self.run_builtin_file_command(command);
+                None
+            }
+        }
+    }
+
+    fn shown_confirmation(&self) -> Option<ui::EditPrompt> {
+        if self.app.help_open() {
+            return None;
+        }
+        self.edit_files.visible_prompt(
+            self.confirmation_target()?,
+            self.app.mode(),
+            self.app.markdown_dirty(),
+        )
+    }
+
+    fn paste_text(&mut self, text: &str, rows: &impl ViewRows) -> bool {
+        if self.app.help_open() || self.floats.active().is_some() || text.is_empty() {
+            return false;
+        }
+        match self.app.mode() {
+            Mode::Search(_) | Mode::Command => {
+                // Prompt input is single-line. No pasted control character is an action.
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    self.app.apply(Action::Insert(ch), rows, "");
+                }
+                return true;
+            }
+            Mode::Insert => {}
+            _ => return false,
+        }
+        let was_dirty = self.app.markdown_dirty();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let action = match ch {
+                '\r' | '\n' => {
+                    if ch == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    Action::Submit
+                }
+                _ => Action::Insert(ch),
+            };
+            // Paste is source-only text, never a confirmation or a sequence of commands.
+            self.app.apply(action, rows, "");
+        }
+        if !was_dirty && self.app.markdown_dirty() {
+            self.pdf.depart(self.app.document_id());
+        }
+        true
     }
 
     fn copy_visual(&mut self, rows: &impl ViewRows) {
@@ -347,6 +455,25 @@ impl Session {
     ) {
         let area = frame.area();
         let body = ui::body_area(area, self.app.mode());
+        if self.app.mode() == Mode::Insert {
+            let scheme = runtime.colorscheme();
+            self.drawn_cursor = None;
+            ui::editor::draw(
+                frame,
+                &self.app,
+                &mut self.editor_top,
+                self.floats.active().is_some() || self.edit_files.modal(),
+                &scheme,
+            );
+            if let Some(overlay) = runtime.overlay() {
+                overlay.draw(frame, body, &scheme);
+            }
+            self.floats.draw(frame, body, &scheme);
+            if let Some(prompt) = self.shown_confirmation() {
+                ui::draw_edit_confirmation(frame, prompt, &scheme);
+            }
+            return;
+        }
         self.app.reflow(layout, usize::from(body.height));
         if let Some((id, line)) = self.source_scroll.take()
             && id == self.app.document_id()
@@ -357,7 +484,7 @@ impl Session {
                 .place_line_cursor(layout.cursor_for_source_line(line));
         }
         let scheme = runtime.colorscheme();
-        let float_active = self.floats.active().is_some();
+        let float_active = self.floats.active().is_some() || self.edit_files.modal();
         self.drawn_cursor = ui::body_cursor(&self.app, body, layout, float_active)
             .zip(self.app.cursor_source())
             .map(|(position, source)| DrawnCursor {
@@ -381,6 +508,9 @@ impl Session {
             overlay.draw(frame, body, &scheme);
         }
         self.floats.draw(frame, body, &scheme);
+        if let Some(prompt) = self.shown_confirmation() {
+            ui::draw_edit_confirmation(frame, prompt, &scheme);
+        }
     }
 
     fn sync_pdf_layout(
@@ -417,7 +547,10 @@ impl Session {
     }
 
     fn body_uninterrupted(&self) -> bool {
-        self.app.mode() == Mode::Normal && !self.app.help_open() && self.floats.active().is_none()
+        self.app.mode() == Mode::Normal
+            && !self.app.help_open()
+            && self.floats.active().is_none()
+            && !self.edit_files.modal()
     }
 
     fn document_kind(&self) -> DocumentKind {
@@ -543,7 +676,9 @@ fn require_regular_file(path: &Path) -> io::Result<()> {
 impl Host for RefCell<Session> {
     fn leave_visual(&self, view: u64) -> Result<bool, String> {
         validate_view(view)?;
-        Ok(self.borrow_mut().app.leave_visual())
+        let mut session = self.borrow_mut();
+        session.enforce_confirmation()?;
+        Ok(session.app.leave_visual())
     }
 
     fn cursor_position(&self, view: u64) -> Result<Option<Position>, String> {
@@ -560,6 +695,7 @@ impl Host for RefCell<Session> {
                     && matches!(app.mode(), Mode::Normal | Mode::Visual)
                     && !app.help_open()
                     && session.floats.active().is_none()
+                    && !session.edit_files.modal()
             })
             .map(|cursor| cursor.position))
     }
@@ -691,12 +827,14 @@ impl Host for RefCell<Session> {
 
     fn open_file(&self, view: u64, path: &Path) -> Result<FileOpen, String> {
         validate_view(view)?;
+        let mut session = self.borrow_mut();
+        session.app.check_document_departure()?;
+        session.enforce_confirmation()?;
         if !path.is_absolute() {
             log_document_failure(path, "open_file", "path", "relative_path", None);
             return Err("file path must be an absolute path".into());
         }
         if pdf_format::is_pdf(path) {
-            let mut session = self.borrow_mut();
             if let Err(failure) = session.pdf_geometry {
                 pdf::log_open_failure(path, "open_file", failure);
                 return Err(failure.message.into());
@@ -725,7 +863,6 @@ impl Host for RefCell<Session> {
                 ReadDocumentError::Decode(error) => format!("not valid UTF-8: {error}"),
             }
         })?;
-        let mut session = self.borrow_mut();
         session.source_scroll = None;
         let Session { app, pdf, .. } = &mut *session;
         let id = app.document_id();
@@ -738,6 +875,7 @@ impl Host for RefCell<Session> {
     fn scroll_to_line(&self, view: u64, line: i64) -> Result<(), String> {
         validate_view(view)?;
         let mut session = self.borrow_mut();
+        session.enforce_confirmation()?;
         if session
             .app
             .document()
@@ -761,7 +899,9 @@ impl Host for RefCell<Session> {
 
     fn close_vcs_diff(&self, view: u64) -> Result<(), String> {
         validate_view(view)?;
-        self.borrow_mut().close_vcs_diff();
+        let mut state = self.borrow_mut();
+        state.enforce_confirmation()?;
+        state.close_vcs_diff();
         Ok(())
     }
 
@@ -773,12 +913,14 @@ impl Host for RefCell<Session> {
             Direction::Forward
         };
         let mut state = self.borrow_mut();
+        state.enforce_confirmation()?;
         Ok(state.vcs_diff.can_navigate() && state.app.step_comparison(direction))
     }
 
     fn open_float(&self, view: u64, options: FloatOptions) -> Result<u64, String> {
         validate_view(view)?;
         let mut state = self.borrow_mut();
+        state.enforce_confirmation()?;
         let Session {
             app, floats, pdf, ..
         } = &mut *state;
@@ -893,13 +1035,16 @@ fn run_document(
     )?;
     let mut image_mode = terminal_input.image_mode();
     let mut width = size.width;
-    let (document_id, epoch, markdown, wants_mermaid, comparison, owned) = {
+    let (document_id, epoch, edit_revision, insert, markdown, wants_mermaid, comparison, owned) = {
         let mut state = session.borrow_mut();
-        let markdown = state.app.document().as_pdf().is_none();
+        let insert = state.app.mode() == Mode::Insert;
+        let markdown = state.app.document().as_pdf().is_none() && !insert;
         let wants_mermaid = markdown && state.display().watches_mermaid_viewport();
         (
             state.app.document_id(),
             state.app.display_epoch(),
+            state.app.edit_revision(),
+            insert,
             markdown,
             wants_mermaid,
             state.app.comparison().cloned(),
@@ -939,6 +1084,8 @@ fn run_document(
         state.app.should_quit()
             || state.app.document_id() != document_id
             || state.app.display_epoch() != epoch
+            || state.app.edit_revision() != edit_revision
+            || (state.app.mode() == Mode::Insert) != insert
     };
     let presentation_changed = |state: &Session| match (&owned, state.vcs_diff.frame()) {
         (Some(old), Some(new)) => !Rc::ptr_eq(old, new),
@@ -957,10 +1104,20 @@ fn run_document(
         let mode = terminal_input.image_mode();
         let mut drawn_size = Size::default();
         let mut more_tiles = false;
+        let mut confirmation_drawn = false;
         draw_frame(screen, mode, |frame, retired| {
             let area = frame.area();
             drawn_size = area.as_size();
             let mut session = session.borrow_mut();
+            let target = session.confirmation_target();
+            let dirty = session.app.markdown_dirty();
+            session.edit_files.invalidate_unless_current(target, dirty);
+            confirmation_drawn = session
+                .shown_confirmation()
+                .is_some_and(|prompt| ui::confirmation_fits(area, prompt));
+            if !confirmation_drawn {
+                session.edit_files.hide();
+            }
             retired.extend(session.vcs_diff.retired_images());
             let md = (markdown && owned.is_none()).then(|| {
                 prepared.get_or_init(|| {
@@ -1017,6 +1174,7 @@ fn run_document(
             let body = ui::body_area(area, session.app.mode());
             more_tiles = !session.app.help_open()
                 && session.floats.active().is_none()
+                && !session.edit_files.modal()
                 && layout.pdf_transfer_pending_with_overlay(
                     body,
                     session.app.top_row(),
@@ -1066,16 +1224,11 @@ fn run_document(
             if terminal_input.exit_requested() {
                 return Ok(());
             }
-            let key = keys.pop_replayed().map_or_else(
-                || {
-                    if more_tiles {
-                        terminal_input.poll_key_for(Duration::from_millis(8))
-                    } else {
-                        terminal_input.poll_key()
-                    }
-                },
-                |key| Ok(Some(key)),
-            )?;
+            let timeout = Duration::from_millis(if more_tiles { 8 } else { 100 });
+            let (event, fresh) =
+                keys.next_event(session, confirmation_drawn, timeout, |request| {
+                    terminal_input.read_input(request)
+                })?;
             if terminal_input.exit_requested() {
                 return Ok(());
             }
@@ -1088,8 +1241,8 @@ fn run_document(
             )?;
             let stale_mermaid = mermaid_stale(terminal_input, previous_size.width);
             if resized || stale_mermaid {
-                if let Some(key) = key {
-                    keys.replay.push_front(key);
+                if let Some(event) = event {
+                    keys.requeue(event);
                 }
                 if stale_mermaid {
                     return Ok(());
@@ -1097,7 +1250,7 @@ fn run_document(
                 break;
             }
             let before = session.borrow().body_uninterrupted();
-            let redraw = keys.dispatch(key, session, runtime, layout, search_text);
+            let redraw = keys.dispatch_event(event, fresh, session, runtime, layout, search_text);
             if terminal_input.exit_requested() || session.borrow().app.should_quit() {
                 return Ok(());
             }
@@ -1268,8 +1421,10 @@ fn poll_markdown_handoff(
     let redraw = reload.poll(state, now, input_busy);
     // A modal body will not consume a watch signal yet. Its last accepted
     // text can still finish opening without changing that mode or its input.
-    let reading =
-        reload.waiting_for_read() && state.app.mode() == Mode::Normal && !state.app.help_open();
+    let reading = reload.waiting_for_read()
+        && state.app.mode() == Mode::Normal
+        && !state.app.help_open()
+        && !state.app.markdown_dirty();
     let installed = geometry(state)?
         .is_some_and(|geometry| state.advance_vcs_diff(geometry, !input_busy && !reading));
     Ok((redraw, installed))
@@ -1353,6 +1508,11 @@ fn poll_pdf_with_cell_size(
 ) -> bool {
     let update = {
         let mut state = session.borrow_mut();
+        if state.app.markdown_dirty() || state.edit_files.modal() {
+            let id = state.app.document_id();
+            state.pdf.depart(id);
+            return false;
+        }
         let Session {
             pdf,
             app,
@@ -1403,19 +1563,73 @@ fn deliver_vcs_diff(session: &RefCell<Session>, runtime: &Runtime) -> bool {
 }
 
 impl InputQueue {
+    #[cfg(test)]
     fn pop_replayed(&mut self) -> Option<KeyEvent> {
         self.replay.pop_front()
+    }
+
+    fn requeue(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => self.replay.push_front(key),
+            Event::Paste(text) => self.resize_paste = Some(text),
+            _ => {}
+        }
+    }
+
+    fn next_event(
+        &mut self,
+        session: &RefCell<Session>,
+        confirmation_drawn: bool,
+        timeout: Duration,
+        mut read: impl FnMut(InputRead) -> io::Result<BufferedInput>,
+    ) -> io::Result<(Option<Event>, bool)> {
+        if let Some(event) = self
+            .resize_paste
+            .take()
+            .map(Event::Paste)
+            .or_else(|| self.replay.pop_front().map(Event::Key))
+        {
+            return Ok((Some(event), false));
+        }
+        let needs_boundary = {
+            let state = session.borrow();
+            confirmation_drawn && !state.edit_files.ready() && state.shown_confirmation().is_some()
+        };
+        let mut fresh = true;
+        if needs_boundary {
+            // Only an empty terminal queue *after* drawing can arm the question.
+            // Work already read by either queue still belongs to the preceding mode.
+            match read(InputRead::Buffered)? {
+                BufferedInput::Event(event) => return Ok((Some(event), false)),
+                BufferedInput::Pending => fresh = false,
+                BufferedInput::Empty if self.busy(Instant::now()) => fresh = false,
+                BufferedInput::Empty => {
+                    self.input.reset();
+                    self.undecided_key = None;
+                    session.borrow_mut().edit_files.after_drawing_and_draining();
+                }
+            }
+        }
+        Ok((
+            match read(InputRead::Wait(timeout))? {
+                BufferedInput::Event(event) => Some(event),
+                _ => None,
+            },
+            fresh,
+        ))
     }
 
     fn busy(&self, now: Instant) -> bool {
         // Let an ambiguous key sequence resolve before replacing the displayed document.
         // Pure prefixes have no input deadline and can survive a reload.
-        !self.replay.is_empty()
+        self.resize_paste.is_some()
+            || !self.replay.is_empty()
             || self
                 .undecided_key
                 .is_some_and(|key| now.duration_since(key) < Duration::from_millis(350))
     }
 
+    #[cfg(test)]
     fn dispatch(
         &mut self,
         key: Option<KeyEvent>,
@@ -1424,6 +1638,34 @@ impl InputQueue {
         rows: &impl ViewRows,
         search_text: &str,
     ) -> bool {
+        self.dispatch_event(
+            key.map(Event::Key),
+            true,
+            session,
+            runtime,
+            rows,
+            search_text,
+        )
+    }
+
+    fn dispatch_event(
+        &mut self,
+        event: Option<Event>,
+        fresh: bool,
+        session: &RefCell<Session>,
+        runtime: &Runtime,
+        rows: &impl ViewRows,
+        search_text: &str,
+    ) -> bool {
+        let key = match event {
+            Some(Event::Key(key)) => Some(key),
+            Some(Event::Paste(text)) => return session.borrow_mut().paste_text(&text, rows),
+            _ => None,
+        };
+        if session.borrow().edit_files.ready() {
+            return fresh
+                && key.is_some_and(|key| session.borrow_mut().handle_file_confirmation(key));
+        }
         let active_float = session.borrow().floats.active();
         if let Some((view, float)) = active_float {
             self.input.reset();
@@ -1475,15 +1717,15 @@ impl InputQueue {
         }
         match dispatch.action {
             InputAction::Builtin(Action::Submit) => {
-                let (input, kind) = {
+                let command = {
                     let mut state = session.borrow_mut();
                     if state.app.mode() != Mode::Command || state.app.help_open() {
                         state.apply(Action::Submit, rows, search_text);
                         return true;
                     }
-                    (state.app.submit_command(), state.document_kind())
+                    state.submit_command()
                 };
-                if let Some(input) = input {
+                if let Some((input, kind)) = command {
                     match runtime.run_command(input.trim(), kind) {
                         Ok(true) => {}
                         Ok(false) => session.borrow_mut().app.unknown_command(),
@@ -1547,6 +1789,7 @@ mod tests {
     };
 
     mod lua_commands;
+    mod markdown_edit;
     mod process_fixture;
     mod vcs_diff;
     mod visual_copy;

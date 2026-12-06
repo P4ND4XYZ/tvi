@@ -127,6 +127,7 @@ pub(super) struct Reload {
     current: Option<u64>,
     watch: Option<Watch>,
     pending: Option<(Instant, u8)>,
+    dirty_checked: bool,
     read_failed: bool,
     watch_failed: bool,
     watch_notice_pending: bool,
@@ -156,18 +157,33 @@ impl Reload {
         if let Some(watch) = &self.watch {
             if watch.changed() {
                 self.pending.get_or_insert((now, 0));
+                self.dirty_checked = false;
             }
             if watch.parent_lost() {
                 self.watch = None;
-                self.pending = None;
+                self.pending = session.app.markdown_dirty().then_some((now, 0));
+                self.dirty_checked = false;
                 self.watch_failure(session.app.document_path(), "receive");
             } else if watch.failed() {
                 self.watch_failure(session.app.document_path(), "receive");
             }
         }
-        if input_busy
-            || session.app.mode() != Mode::Normal
-            || session.app.help_open()
+        if input_busy || session.edit_files.modal() || session.app.help_open() {
+            return false;
+        }
+        if session.app.markdown_dirty() {
+            if !self.dirty_checked
+                && matches!(session.app.mode(), Mode::Normal | Mode::Insert)
+                && self.pending.is_some_and(|(due, _)| now >= due)
+            {
+                // Keep the event pending for clean auto-reload after undo,
+                // but read a dirty version only once per notification.
+                self.dirty_checked = true;
+                return session.check_dirty_disk();
+            }
+            return false;
+        }
+        if session.app.mode() != Mode::Normal
             || (session.floats.active().is_some() && !session.vcs_diff.accepting_saved_right())
         {
             return false;
@@ -186,6 +202,7 @@ impl Reload {
         match self.read(session) {
             Ok(changed) => {
                 self.pending = None;
+                self.dirty_checked = false;
                 self.read_failed = false;
                 let cleared = session.app.clear_notice_if(READ_NOTICE);
                 cleared || changed
@@ -239,6 +256,7 @@ impl Reload {
     pub(super) fn queue_change_for_test(&mut self, epoch: u64, now: Instant) {
         self.current = Some(epoch);
         self.pending = Some((now, 0));
+        self.dirty_checked = false;
     }
 
     fn read(&mut self, session: &mut Session) -> Result<bool, ReloadError> {
