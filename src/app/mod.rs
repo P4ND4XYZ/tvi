@@ -15,8 +15,8 @@ pub(crate) use cursor::CursorCell;
 pub use cursor::CursorGrid;
 pub(crate) use document::PdfDocument;
 pub use document::{Document, DocumentLink};
-pub use search::Direction;
 pub(crate) use search::PdfSearch;
+pub use search::{Direction, TextHit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -32,6 +32,8 @@ pub enum Motion {
     CharacterRight,
     WordForward,
     WordBackward,
+    ChunkForward,
+    ChunkBackward,
     RowStart,
     RowEnd,
     LineDown,
@@ -58,6 +60,7 @@ pub enum Action {
     CopyVisual,
     StartCommand,
     StartSearch(Direction),
+    SearchAtCursor(Direction),
     Insert(char),
     Backspace,
     Cancel,
@@ -121,6 +124,22 @@ pub trait ViewRows {
         _trailing_newline: bool,
     ) -> String {
         String::new()
+    }
+
+    fn body_search_text(&self) -> &str {
+        ""
+    }
+
+    fn selection_query(
+        &self,
+        _span: crate::markdown::SourceSpan,
+        _linewise: bool,
+    ) -> Option<(String, Range<usize>)> {
+        None
+    }
+
+    fn selection_matches(&self, _query: &str) -> Vec<TextHit> {
+        Vec::new()
     }
 
     fn row_at_ordered(&self, position: ViewAnchor) -> usize {
@@ -198,6 +217,8 @@ impl Viewport {
             | Motion::CharacterRight
             | Motion::WordForward
             | Motion::WordBackward
+            | Motion::ChunkForward
+            | Motion::ChunkBackward
             | Motion::RowStart
             | Motion::RowEnd => {
                 return;
@@ -391,11 +412,14 @@ impl App {
         self.document.search_highlights_enabled()
     }
 
-    pub fn highlights(&self) -> (&[Range<usize>], Option<&Range<usize>>) {
+    pub fn highlights(&self) -> (&[TextHit], Option<&TextHit>) {
         self.document.text_highlights()
     }
 
     pub fn reflow(&mut self, rows: &impl ViewRows, height: usize) {
+        if let Some(md) = self.document.markdown_mut() {
+            md.search_mut().refresh_layout(rows);
+        }
         self.viewport.reflow(rows, height);
         self.sync_cursor(rows);
     }
@@ -440,6 +464,8 @@ impl App {
                     | Motion::CharacterRight
                     | Motion::WordForward
                     | Motion::WordBackward
+                    | Motion::ChunkForward
+                    | Motion::ChunkBackward
                     | Motion::RowStart
                     | Motion::RowEnd
                     | Motion::LineDown
@@ -455,6 +481,11 @@ impl App {
                 {
                     self.place_visible_cursor(grid, motion == Motion::End);
                 }
+            }
+            (Mode::Normal | Mode::Visual, Action::SearchAtCursor(direction))
+                if self.document.markdown().is_some() =>
+            {
+                self.search_at_cursor(rows, direction);
             }
             (Mode::Normal, Action::StartCommand) => self.start_input(Mode::Command),
             (Mode::Normal, Action::StartSearch(direction)) => {
@@ -497,6 +528,43 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn search_at_cursor(&mut self, rows: &impl ViewRows, direction: Direction) {
+        let Some(grid) = rows.cursor_grid() else {
+            return;
+        };
+        let (kind, query, origin) = if self.mode == Mode::Visual {
+            let Some(span) = self.visual_source() else {
+                return;
+            };
+            let Some((query, origin)) = rows.selection_query(span, self.visual_line()) else {
+                return;
+            };
+            (search::MatchKind::Selection, query, origin)
+        } else {
+            let Some(origin) = self
+                .cursor_cell(grid)
+                .and_then(|cell| grid.word_at(cell.search_start))
+            else {
+                return;
+            };
+            let Some(query) = rows.body_search_text().get(origin.clone()) else {
+                return;
+            };
+            (search::MatchKind::Word, query.to_owned(), origin)
+        };
+        let Some(md) = self.document.markdown_mut() else {
+            return;
+        };
+        let search = md.search_mut();
+        let target = search.submit_body(query, kind, origin, direction, rows);
+        self.notice = search.current().is_none().then(|| "No matches".to_owned());
+        self.leave_visual();
+        if let Some(offset) = target {
+            self.viewport.search_target(offset, rows);
+            self.place_search_cursor(grid);
         }
     }
 
@@ -704,6 +772,6 @@ mod tests {
         app.apply(Action::RepeatSearch { reverse: false }, &anchors, text);
         assert_eq!(app.top_row(), 2);
         assert_eq!(app.search_selection(), Some((2, 3)));
-        assert_eq!(app.highlights().1, Some(&(8..11)));
+        assert_eq!(app.highlights().1.map(|h| &h.bounds), Some(&(8..11)));
     }
 }

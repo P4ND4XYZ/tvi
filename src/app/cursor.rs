@@ -38,14 +38,14 @@ impl CursorCell {
 pub struct CursorGrid {
     cells: Vec<CursorCell>,
     by_source: Vec<usize>,
-    words: word::WordStarts,
+    words: word::Words,
 }
 
 impl CursorGrid {
     pub(crate) fn new(cells: Vec<CursorCell>, text: &str) -> Self {
         let mut by_source = (0..cells.len()).collect::<Vec<_>>();
         by_source.sort_unstable_by_key(|&i| (cells[i].source, i));
-        let words = word::WordStarts::new(&cells, text);
+        let words = word::Words::new(&cells, text);
         Self {
             cells,
             by_source,
@@ -74,6 +74,18 @@ impl CursorGrid {
         }
     }
 
+    pub(super) fn word_at(&self, byte: usize) -> Option<std::ops::Range<usize>> {
+        self.words.at(&self.cells, byte)
+    }
+
+    pub(super) fn word_matches(&self, text: &str, query: &str) -> Vec<super::TextHit> {
+        self.words
+            .ranges(&self.cells)
+            .filter(|r| text.get(r.clone()) == Some(query))
+            .map(super::TextHit::plain)
+            .collect()
+    }
+
     fn source_index(&self, start: usize) -> usize {
         self.by_source
             .partition_point(|&i| self.cells[i].source.start < start)
@@ -99,11 +111,15 @@ impl CursorGrid {
     fn step(&self, index: usize, motion: Motion, column: &mut Option<usize>) -> Option<CursorCell> {
         let point = self.cells[index];
         match motion {
-            Motion::WordForward | Motion::WordBackward => {
+            Motion::WordForward
+            | Motion::WordBackward
+            | Motion::ChunkForward
+            | Motion::ChunkBackward => {
                 let target = self.words.target(
                     &self.cells,
                     point.search_start,
-                    motion == Motion::WordForward,
+                    matches!(motion, Motion::WordForward | Motion::ChunkForward),
+                    matches!(motion, Motion::ChunkForward | Motion::ChunkBackward),
                 )?;
                 *column = None;
                 Some(target)
@@ -258,7 +274,13 @@ impl App {
             return false;
         }
         let row_edge = matches!(motion, Motion::RowStart | Motion::RowEnd);
-        let word = matches!(motion, Motion::WordForward | Motion::WordBackward);
+        let word = matches!(
+            motion,
+            Motion::WordForward
+                | Motion::WordBackward
+                | Motion::ChunkForward
+                | Motion::ChunkBackward
+        );
         let source_vertical =
             self.visual_line() && matches!(motion, Motion::LineUp | Motion::LineDown);
         let next = if source_vertical {
@@ -343,7 +365,12 @@ impl App {
         let hit = cells
             .iter()
             .find(|cell| (cell.search_start..cell.search_end).contains(&offset));
-        self.cursor.point = hit.or_else(|| cells.first()).map(CursorCell::point);
+        self.cursor.point = hit
+            .map(|cell| CursorPoint {
+                source: cell.source,
+                search_start: Some(cell.search_start),
+            })
+            .or_else(|| cells.first().map(CursorCell::point));
         self.cursor.column = None;
         // On reflow the existing search anchor controls the viewport, including for
         // matches on synthetic text with no corresponding cursor position.

@@ -543,6 +543,22 @@ impl<'a> Layout<'a> {
 }
 
 impl ViewRows for Layout<'_> {
+    fn body_search_text(&self) -> &str {
+        self.document.map_or("", RenderedMarkdown::search_text)
+    }
+
+    fn selection_query(
+        &self,
+        span: crate::markdown::SourceSpan,
+        linewise: bool,
+    ) -> Option<(String, Range<usize>)> {
+        Layout::selection_query(self, span, linewise)
+    }
+
+    fn selection_matches(&self, query: &str) -> Vec<crate::app::TextHit> {
+        Layout::selection_matches(self, query)
+    }
+
     fn visual_copy_text(
         &self,
         selection: crate::markdown::SourceSpan,

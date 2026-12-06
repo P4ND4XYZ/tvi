@@ -68,6 +68,11 @@ fn visual_y_copies_to_clipboard_only_after_success() -> Result<(), Box<dyn Error
     press('V');
     press('y');
     assert_eq!(clipboard.borrow().writes, ["あい", "あいう\n"]);
+    press('V');
+    press('*');
+    assert_eq!(session.borrow().app.mode(), Mode::Normal);
+    assert_eq!(session.borrow().app.search_query(), "あいう");
+    assert_eq!(clipboard.borrow().writes, ["あい", "あいう\n"]);
     assert_eq!(session.borrow().app.notice(), None);
     Ok(())
 }
@@ -131,6 +136,14 @@ fn hidden_selection_leaves_clipboard_and_selection_untouched() {
     let diagram = TuiMarkdown.render_with_diagrams(source, 40, &resources, &[(0, Some(0))]);
     let layout = Layout::at_width(&diagram, 40);
     session.app.reflow(&layout, 10);
+    session.apply(
+        Action::SearchAtCursor(crate::app::Direction::Backward),
+        &layout,
+        diagram.search_text(),
+    );
+    assert_eq!(session.app.mode(), Mode::Visual);
+    assert_eq!(session.app.visual_source(), selection);
+    assert!(session.app.search_query().is_empty());
     session.apply(Action::CopyVisual, &layout, diagram.search_text());
     assert!(clipboard.borrow().writes.is_empty());
     assert_eq!(session.app.mode(), Mode::Visual);

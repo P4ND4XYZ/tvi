@@ -1,7 +1,95 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use super::Layout;
 use crate::markdown::{RenderedMarkdown, SourceSpan, TableLine};
+
+/// Copy text together with the display byte runs that contributed to it.
+#[derive(Default)]
+struct BodyText {
+    text: String,
+    // Logical text range and its corresponding first display byte. Inserted
+    // separators have no display bytes and must never paint a table border.
+    runs: Vec<(Range<usize>, usize)>,
+}
+
+impl BodyText {
+    fn map(&mut self, local: Range<usize>, display: usize) {
+        if let Some((last, start)) = self.runs.last_mut()
+            && last.end == local.start
+            && *start + last.len() == display
+        {
+            last.end = local.end;
+        } else {
+            self.runs.push((local, display));
+        }
+    }
+
+    fn push(&mut self, s: &str, display: usize) {
+        let start = self.text.len();
+        self.text.push_str(s);
+        self.map(start..self.text.len(), display);
+    }
+
+    fn append(&mut self, other: Self) {
+        let start = self.text.len();
+        self.text.push_str(&other.text);
+        for (r, display) in other.runs {
+            self.map(start + r.start..start + r.end, display);
+        }
+    }
+
+    fn bounds(&self) -> Option<Range<usize>> {
+        let (_, first) = self.runs.first()?;
+        let (last, end) = self.runs.last()?;
+        Some(*first..end + last.len())
+    }
+
+    /// Intersect a match with the first and last mapped runs. Separators
+    /// between them are logical text only.
+    fn hit_bounds(&self, query: Range<usize>) -> Option<(Range<usize>, bool)> {
+        let first = self.runs.partition_point(|(r, _)| r.end <= query.start);
+        let end = self.runs.partition_point(|(r, _)| r.start < query.end);
+        let parts = self.runs.get(first..end)?;
+        let (a, start) = parts.first()?;
+        let (b, last) = parts.last()?;
+        Some((
+            start + query.start.saturating_sub(a.start)..last + (query.end.min(b.end) - b.start),
+            parts.len() > 1,
+        ))
+    }
+}
+
+// Linear-time overlapping literal matches. A selected occurrence of "aa"
+// inside "aaa" must be findable even when it starts at the second character.
+fn overlapping_starts<'a>(text: &'a str, query: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let needle = query.as_bytes();
+    debug_assert!(!needle.is_empty());
+    let mut prefix = vec![0; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        while matched > 0 && needle[i] != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if needle[i] == needle[matched] {
+            matched += 1;
+        }
+        prefix[i] = matched;
+    }
+    matched = 0;
+    text.bytes().enumerate().filter_map(move |(i, b)| {
+        while matched > 0 && b != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if b == needle[matched] {
+            matched += 1;
+        }
+        if matched != needle.len() {
+            return None;
+        }
+        matched = prefix[matched - 1];
+        Some(i + 1 - needle.len())
+    })
+}
 
 impl Layout<'_> {
     /// 選択された書記素は実際のレイアウトから、順序と区切りは折り返し前の本文から得る。
@@ -11,10 +99,67 @@ impl Layout<'_> {
         linewise: bool,
         trailing_newline: bool,
     ) -> String {
-        let (Some(doc), Some(grid)) = (self.document, &self.cursor) else {
-            return String::new();
+        let mut body = self.selected_body(selection, linewise).text;
+        if !body.is_empty() && linewise && trailing_newline {
+            body.push('\n');
+        }
+        body
+    }
+
+    pub(super) fn selection_query(
+        &self,
+        span: SourceSpan,
+        linewise: bool,
+    ) -> Option<(String, Range<usize>)> {
+        let body = self.selected_body(span, linewise);
+        let bounds = body.bounds()?;
+        Some((body.text, bounds))
+    }
+
+    pub(super) fn selection_matches(&self, query: &str) -> Vec<crate::app::TextHit> {
+        let Some(grid) = self.cursor.as_ref() else {
+            return Vec::new();
         };
-        let mut result = String::new();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let body = self.selected_body(
+            SourceSpan {
+                start: 0,
+                end: usize::MAX,
+            },
+            true,
+        );
+        let mut cells: Vec<_> = grid.in_rows(0, usize::MAX).iter().collect();
+        cells.sort_unstable_by_key(|cell| cell.search_start);
+        let display: Arc<[Range<usize>]> = body.runs.iter().map(|(r, d)| *d..d + r.len()).collect();
+        // Exclude decoration, including a selectable fallback image path removed by copy.
+        let mut run = 0;
+        cells.retain(|cell| {
+            while run < display.len() && display[run].end <= cell.search_start {
+                run += 1;
+            }
+            display.get(run).is_some_and(|r| r.start < cell.search_end)
+        });
+        overlapping_starts(&body.text, query)
+            .filter_map(|start| {
+                let (bounds, several_runs) = body.hit_bounds(start..start + query.len())?;
+                let i = cells.partition_point(|c| c.search_end <= bounds.start);
+                let first = cells.get(i).filter(|c| c.search_start < bounds.end)?;
+                Some(crate::app::TextHit::mapped(
+                    bounds,
+                    first.search_start,
+                    several_runs.then(|| display.clone()),
+                ))
+            })
+            .collect()
+    }
+
+    fn selected_body(&self, selection: SourceSpan, linewise: bool) -> BodyText {
+        let (Some(doc), Some(grid)) = (self.document, &self.cursor) else {
+            return BodyText::default();
+        };
+        let mut result = BodyText::default();
         let mut has_body = false;
         let mut blank_lines = 0;
         let mut tables = doc.tables.iter().peekable();
@@ -66,7 +211,7 @@ impl Layout<'_> {
                 else {
                     continue;
                 };
-                if content.is_empty() {
+                if content.text.is_empty() {
                     // A selected one-column table row with an empty cell is
                     // an empty TSV record, not an unselected or decoration row.
                     blank_lines += 1;
@@ -74,21 +219,20 @@ impl Layout<'_> {
                 }
                 content
             } else {
-                join_text(text, &ranges)
+                join_text(text, &ranges, bytes.start)
             };
-            if !content.is_empty() {
-                if !result.is_empty() {
-                    result.extend(std::iter::repeat_n('\n', blank_lines + 1));
+            if !content.text.is_empty() {
+                if !result.text.is_empty() {
+                    result
+                        .text
+                        .extend(std::iter::repeat_n('\n', blank_lines + 1));
                 }
                 blank_lines = 0;
-                result.push_str(&content);
+                result.append(content);
             }
         }
         if !has_body {
-            return String::new();
-        }
-        if linewise && trailing_newline {
-            result.push('\n');
+            return BodyText::default();
         }
         result
     }
@@ -135,7 +279,7 @@ fn table_row(
     selected: &[Range<usize>],
     selection: SourceSpan,
     linewise: bool,
-) -> Option<String> {
+) -> Option<BodyText> {
     let source = doc
         .source_map
         .table_source_lines
@@ -162,41 +306,55 @@ fn table_row(
             let end = offsets[pair[1]];
             let first = selected.partition_point(|r| r.end <= start);
             let last = selected.partition_point(|r| r.start < end);
-            join_text(text, &selected[first..last])
+            join_text(text, &selected[first..last], doc.line_ranges()[row].start)
         })
         .collect();
     let left = if linewise || selection.start <= source.start {
         Some(0)
     } else {
-        cells.iter().position(|cell| !cell.is_empty())
+        cells.iter().position(|cell| !cell.text.is_empty())
     };
     let right = if linewise || selection.end >= source.end {
         cells.len().checked_sub(1)
     } else {
-        cells.iter().rposition(|cell| !cell.is_empty())
+        cells.iter().rposition(|cell| !cell.text.is_empty())
     };
     match (left, right) {
-        (Some(first), Some(last)) if first <= last => Some(cells[first..=last].join("\t")),
+        (Some(first), Some(last)) if first <= last => {
+            let mut row = BodyText::default();
+            for (i, cell) in cells
+                .into_iter()
+                .skip(first)
+                .take(last - first + 1)
+                .enumerate()
+            {
+                if i > 0 {
+                    row.text.push('\t');
+                }
+                row.append(cell);
+            }
+            Some(row)
+        }
         _ => None,
     }
 }
 
 // Join only genuine display spaces between selected graphemes (soft breaks
 // and normalized multiline code); prefixes, markup and ANSI styles aren't text.
-fn join_text(text: &str, selected: &[Range<usize>]) -> String {
-    let mut out = String::new();
+fn join_text(text: &str, selected: &[Range<usize>], base: usize) -> BodyText {
+    let mut out = BodyText::default();
     let mut end = None;
     for range in selected {
         let start = if let Some(previous) = end {
             if range.start > previous && text[previous..range.start].bytes().all(|b| b == b' ') {
-                out.push_str(&text[previous..range.start]);
+                out.push(&text[previous..range.start], base + previous);
             }
             range.start.max(previous)
         } else {
             range.start
         };
         if start < range.end {
-            out.push_str(&text[start..range.end]);
+            out.push(&text[start..range.end], base + start);
             end = Some(range.end);
         }
     }

@@ -96,7 +96,7 @@ impl Document {
         }
     }
 
-    fn markdown_mut(&mut self) -> Option<&mut Markdown> {
+    pub(super) fn markdown_mut(&mut self) -> Option<&mut Markdown> {
         match &mut self.content {
             Content::Markdown(markdown) => Some(markdown),
             Content::Pdf(_) => None,
@@ -232,7 +232,7 @@ impl Document {
         }
     }
 
-    pub(super) fn text_highlights(&self) -> (&[Range<usize>], Option<&Range<usize>>) {
+    pub(super) fn text_highlights(&self) -> (&[super::TextHit], Option<&super::TextHit>) {
         self.markdown().map_or((&[], None), Markdown::highlights)
     }
 

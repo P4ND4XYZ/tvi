@@ -89,7 +89,11 @@ impl Markdown {
         &self.search
     }
 
-    pub(super) fn highlights(&self) -> (&[Range<usize>], Option<&Range<usize>>) {
+    pub(in crate::app) fn search_mut(&mut self) -> &mut Search {
+        &mut self.search
+    }
+
+    pub(super) fn highlights(&self) -> (&[crate::app::TextHit], Option<&crate::app::TextHit>) {
         if self.search.highlights {
             (self.search.matches(), self.search.current())
         } else {
@@ -110,7 +114,7 @@ impl Markdown {
         direction: Direction,
     ) -> Option<String> {
         let offset = rows.anchor_at(viewport.top).unwrap_or(viewport.anchor).byte;
-        self.search.submit(query, direction, text, offset);
+        self.search.submit(query, direction, text, offset, rows);
         self.reveal_search(viewport, rows)
     }
 
@@ -126,7 +130,7 @@ impl Markdown {
 
     fn reveal_search(&self, viewport: &mut Viewport, rows: &impl ViewRows) -> Option<String> {
         if let Some(hit) = self.search.current() {
-            viewport.search_target(hit.start, rows);
+            viewport.search_target(hit.anchor, rows);
             None
         } else if self.search.query().is_empty() {
             Some("No previous search".into())

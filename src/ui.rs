@@ -234,10 +234,10 @@ fn highlight(
         let Some((first, last)) = row.cells.first().zip(row.cells.last()) else {
             continue;
         };
-        let start = matches.partition_point(|hit| hit.end <= first.bytes.start);
+        let start = matches.partition_point(|hit| hit.bounds.end <= first.bytes.start);
         for hit in matches[start..]
             .iter()
-            .take_while(|hit| hit.start < last.bytes.end)
+            .take_while(|hit| hit.bounds.start < last.bytes.end)
             .filter(|&hit| Some(hit) != current)
             .chain(current)
         {
@@ -252,7 +252,10 @@ fn highlight(
                     Style::new().bg(Color::Blue).fg(Color::White),
                 )
             };
-            for cell in row.cells_for(hit.clone()) {
+            for cell in hit
+                .pieces_in(first.bytes.start..last.bytes.end)
+                .flat_map(|r| row.cells_for(r))
+            {
                 let (Ok(left), Ok(right)) = (
                     u16::try_from(cell.columns.start),
                     u16::try_from(cell.columns.end),
@@ -269,7 +272,8 @@ fn highlight(
 
 const HELP: &str = "Help (Esc to close)\n\
     Markdown: h/j/k/l or arrows  Move cursor\n\
-    w/b  Next/previous word start\n\
+    w/b  Next/previous word start   W/B  Next/previous whitespace-delimited chunk\n\
+    */#  Search word or selection forward/backward\n\
     ^/$  First nonblank/last character of the displayed row\n\
     v/V  Select characters/source lines   y  Copy selection   Esc  Leave selection\n\
     PDF: j/↓ k/↑  Scroll line down/up\n\
@@ -290,6 +294,8 @@ mod tests {
     use super::*;
     use crate::markdown::tui_markdown::TuiMarkdown;
     use input::Input;
+
+    mod body_search;
 
     fn paint(
         terminal: &mut Terminal<TestBackend>,

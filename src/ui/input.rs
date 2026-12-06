@@ -114,7 +114,23 @@ const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
 ];
 
 // Optional in both body modes: existing Lua mappings may override these keys.
-const MARKDOWN_MOTION_BINDINGS: &[(&[Chord], Action)] = &[
+const MARKDOWN_BODY_BINDINGS: &[(&[Chord], Action)] = &[
+    (
+        &[Chord::plain(Char('W'))],
+        Action::Move(Motion::ChunkForward),
+    ),
+    (
+        &[Chord::plain(Char('B'))],
+        Action::Move(Motion::ChunkBackward),
+    ),
+    (
+        &[Chord::plain(Char('*'))],
+        Action::SearchAtCursor(Direction::Forward),
+    ),
+    (
+        &[Chord::plain(Char('#'))],
+        Action::SearchAtCursor(Direction::Backward),
+    ),
     (&[Chord::plain(Char('^'))], Action::Move(Motion::RowStart)),
     (&[Chord::plain(Char('$'))], Action::Move(Motion::RowEnd)),
     (
@@ -303,7 +319,7 @@ impl Keymap {
                 _ => (NORMAL_BINDINGS, &[][..]),
             };
             let markdown_motions = if markdown {
-                MARKDOWN_MOTION_BINDINGS
+                MARKDOWN_BODY_BINDINGS
             } else {
                 &[]
             };
@@ -779,14 +795,21 @@ mod tests {
     }
 
     #[test]
-    fn word_motion_keys_are_scoped_to_markdown_body_modes() {
+    fn word_and_search_keys_are_scoped_to_markdown_body_modes() {
         let keymap = Keymap::default();
-        for (ch, motion) in [('w', Motion::WordForward), ('b', Motion::WordBackward)] {
+        for (ch, action) in [
+            ('w', Action::Move(Motion::WordForward)),
+            ('b', Action::Move(Motion::WordBackward)),
+            ('W', Action::Move(Motion::ChunkForward)),
+            ('B', Action::Move(Motion::ChunkBackward)),
+            ('*', Action::SearchAtCursor(Direction::Forward)),
+            ('#', Action::SearchAtCursor(Direction::Backward)),
+        ] {
             let key = KeyEvent::new(Char(ch), KeyModifiers::NONE);
             for markdown in [true, false] {
                 for (mode, expected) in [
-                    (Mode::Normal, markdown.then_some(Action::Move(motion))),
-                    (Mode::Visual, markdown.then_some(Action::Move(motion))),
+                    (Mode::Normal, markdown.then_some(action)),
+                    (Mode::Visual, markdown.then_some(action)),
                     (Mode::Command, Some(Action::Insert(ch))),
                     (Mode::Search(Direction::Forward), Some(Action::Insert(ch))),
                 ] {
@@ -808,8 +831,8 @@ mod tests {
 
         for mode in [Mode::Normal, Mode::Visual] {
             for (ch, modifiers, expected) in [
-                ('W', Mods::SHIFT, None),
-                ('B', Mods::SHIFT, None),
+                ('W', Mods::SHIFT, Some(Motion::ChunkForward)),
+                ('B', Mods::SHIFT, Some(Motion::ChunkBackward)),
                 ('w', Mods::SHIFT, Some(Motion::WordForward)),
                 ('b', Mods::SHIFT, Some(Motion::WordBackward)),
                 ('w', Mods::ALT, None),
@@ -837,9 +860,13 @@ mod tests {
             (Mode::Normal, InputAction::Lua as fn(u64) -> InputAction),
             (Mode::Visual, InputAction::VisualLua),
         ] {
-            for (ch, sequence, motion) in [
-                ('w', "wx", Motion::WordForward),
-                ('b', "bx", Motion::WordBackward),
+            for (ch, sequence, action) in [
+                ('w', "wx", Action::Move(Motion::WordForward)),
+                ('b', "bx", Action::Move(Motion::WordBackward)),
+                ('W', "Wx", Action::Move(Motion::ChunkForward)),
+                ('B', "Bx", Action::Move(Motion::ChunkBackward)),
+                ('*', "*x", Action::SearchAtCursor(Direction::Forward)),
+                ('#', "#x", Action::SearchAtCursor(Direction::Backward)),
             ] {
                 let mut keymap = Keymap::default();
                 let mut input = Input::default();
@@ -853,7 +880,7 @@ mod tests {
                 assert_eq!(press(&mut input, &keymap, ch), None);
                 assert_eq!(
                     input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
-                    Some(InputAction::Builtin(Action::Move(motion))),
+                    Some(InputAction::Builtin(action)),
                 );
                 assert_eq!(press(&mut input, &keymap, ch), None);
                 assert_eq!(

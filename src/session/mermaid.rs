@@ -730,7 +730,7 @@ mod tests {
             assert!(!fresh.has_pending_mermaid());
             assert!(!fresh.document.search_text().contains("first"));
             assert_eq!(
-                state.app.highlights().1.unwrap().start,
+                state.app.highlights().1.unwrap().anchor,
                 fresh.document.search_text().find("needle").unwrap()
             );
         }
@@ -1073,7 +1073,7 @@ mod tests {
         assert_eq!(state.app.search_query(), "needle");
         assert_eq!(state.app.search_selection(), Some((1, 1)));
         assert_eq!(
-            state.app.highlights().1.unwrap().start,
+            state.app.highlights().1.unwrap().anchor,
             text.find("needle").unwrap()
         );
     }
