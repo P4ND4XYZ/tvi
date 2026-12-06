@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::markdown::{MarkdownResources, SourceSpan};
 
@@ -6,14 +6,14 @@ use super::super::{Direction, ViewRows, Viewport, search::Search};
 use super::DocumentLink;
 
 pub(crate) struct Markdown {
-    text: String,
+    text: Arc<String>,
     links: Vec<DocumentLink>,
     resources: MarkdownResources,
     search: Search,
 }
 
 impl Markdown {
-    pub(super) fn new(text: String, links: Vec<DocumentLink>) -> Self {
+    pub(super) fn new(text: Arc<String>, links: Vec<DocumentLink>) -> Self {
         Self {
             text,
             links,
@@ -23,6 +23,10 @@ impl Markdown {
     }
 
     pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn shared_text(&self) -> &Arc<String> {
         &self.text
     }
 
@@ -61,6 +65,10 @@ impl Markdown {
 
     pub(super) fn set_resources(&mut self, resources: MarkdownResources) {
         self.resources = resources;
+    }
+
+    pub(super) fn diagram_state(&self) -> crate::markdown::DiagramState {
+        self.resources.diagram_state()
     }
 
     #[cfg(test)]
@@ -151,18 +159,20 @@ impl Markdown {
         }
         // Each restored block replaces one empty line. Its new byte range is the
         // number of bytes added, excluding the newline that already followed it.
-        let remap = |offset: usize| {
-            let mut added = 0;
-            for range in expansions {
-                if offset <= range.start - added {
-                    break;
-                }
-                added += range.len();
-            }
-            offset + added
-        };
+        let remap = |offset| Self::expanded_offset(offset, expansions);
         *anchor = remap(*anchor);
         self.search.refresh(text, remap, *anchor);
+    }
+
+    pub(super) fn expanded_offset(offset: usize, expansions: &[Range<usize>]) -> usize {
+        let mut added = 0;
+        for range in expansions {
+            if offset <= range.start - added {
+                break;
+            }
+            added += range.len();
+        }
+        offset + added
     }
 
     pub(super) fn collapse_diagram_positions(
@@ -171,16 +181,18 @@ impl Markdown {
         text: &str,
         ranges: &[Range<usize>],
     ) {
-        let remap = |offset: usize| {
-            let removed = ranges
-                .iter()
-                .take_while(|range| range.start < offset)
-                .map(|range| offset.min(range.end) - range.start)
-                .sum::<usize>();
-            offset - removed
-        };
+        let remap = |offset| Self::collapsed_offset(offset, ranges);
         *anchor = remap(*anchor);
         self.search.refresh(text, remap, *anchor);
+    }
+
+    pub(super) fn collapsed_offset(offset: usize, ranges: &[Range<usize>]) -> usize {
+        let removed = ranges
+            .iter()
+            .take_while(|range| range.start < offset)
+            .map(|range| offset.min(range.end) - range.start)
+            .sum::<usize>();
+        offset - removed
     }
 
     pub(super) fn refresh_reloaded_positions(&mut self, anchor: &mut usize, text: &str) {

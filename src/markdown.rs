@@ -2,6 +2,7 @@ use std::ops::{Range, RangeInclusive};
 
 use ratatui::text::Text;
 
+pub(crate) mod diff;
 pub(crate) mod mermaid;
 mod source_lines;
 mod source_map;
@@ -42,6 +43,28 @@ pub struct MarkdownResources {
     pub(crate) unshown_diagrams: Vec<usize>,
     // Still awaiting a result when the viewer left this history entry.
     pub(crate) pending_diagrams: Vec<usize>,
+}
+
+pub(crate) struct DiagramState {
+    successful: Option<Vec<usize>>,
+    unshown: Vec<usize>,
+    pending: Vec<usize>,
+}
+
+impl MarkdownResources {
+    pub(crate) fn diagram_state(&self) -> DiagramState {
+        DiagramState {
+            successful: self.successful_diagrams.clone(),
+            unshown: self.unshown_diagrams.clone(),
+            pending: self.pending_diagrams.clone(),
+        }
+    }
+
+    pub(crate) fn set_diagram_state(&mut self, state: DiagramState) {
+        self.successful_diagrams = state.successful;
+        self.unshown_diagrams = state.unshown;
+        self.pending_diagrams = state.pending;
+    }
 }
 
 /// すべての画像開始イベントを数えた文書内通番。

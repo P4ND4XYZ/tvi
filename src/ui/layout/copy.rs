@@ -156,7 +156,7 @@ impl Layout<'_> {
     }
 
     fn selected_body(&self, selection: SourceSpan, linewise: bool) -> BodyText {
-        let (Some(doc), Some(grid)) = (self.document, &self.cursor) else {
+        let (Some(doc), Some(grid)) = (self.document.as_deref(), &self.cursor) else {
             return BodyText::default();
         };
         let mut result = BodyText::default();

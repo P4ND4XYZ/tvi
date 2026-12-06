@@ -14,6 +14,11 @@ mod process;
 mod session;
 mod terminal;
 mod ui;
+#[allow(
+    dead_code,
+    reason = "the diff view will connect the VCS adapter in a later change"
+)]
+mod vcs;
 #[cfg(windows)]
 #[path = "process/windows.rs"]
 mod windows_job;

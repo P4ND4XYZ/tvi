@@ -44,6 +44,8 @@ struct LinkSuffix {
 #[derive(Default)]
 pub(crate) struct SourceMap {
     lines: Vec<Vec<Run>>,
+    // Generated markers (e.g. list bullets and code fences) do not add cursor runs.
+    row_marks: Vec<Option<usize>>,
     // (end in parser input, cumulative bytes added by sanitizing the input).
     replacements: Vec<(usize, usize)>,
     starts: Vec<usize>,
@@ -80,8 +82,28 @@ impl SourceMap {
     pub(super) fn new(lines: usize) -> Self {
         Self {
             lines: (0..lines).map(|_| Vec::new()).collect(),
+            row_marks: vec![None; lines],
             ..Self::default()
         }
+    }
+
+    pub(super) fn mark_row(&mut self, at: Option<Position>, source: usize) {
+        if let Some((row, _)) = at
+            && let Some(mark) = self.row_marks.get_mut(row)
+        {
+            *mark = Some(mark.map_or(source, |previous| previous.min(source)));
+        }
+    }
+
+    pub(crate) fn logical_source_start(&self, row: usize) -> Option<usize> {
+        let marker = self.row_marks.get(row).copied().flatten();
+        self.lines
+            .get(row)?
+            .iter()
+            .map(|run| run.source.start)
+            .chain(marker)
+            .min()
+            .map(|offset| self.original(offset))
     }
 
     pub(super) fn set_source(&mut self, original: &str, replaced: impl Fn(char) -> bool) {
@@ -416,6 +438,30 @@ pub(super) fn map_code(
         map.literal(row, byte, value, raw.start);
         return Some(Vec::new());
     }
+    let runs = code_source_runs(value, source, range, containers, in_table)?;
+    let mut anchors = Vec::new();
+    for (display, raw) in runs {
+        let offset = normalized_len(&value[..display.start]);
+        map.literal(row, byte + offset, &value[display], raw.start);
+        anchors.push((raw.start, offset));
+    }
+    Some(anchors)
+}
+
+/// Byte ranges in the parsed inline code paired with their literal source.
+pub(super) fn code_source_runs(
+    value: &CowStr<'_>,
+    source: &str,
+    range: Range<usize>,
+    containers: &CodeContainers,
+    in_table: bool,
+) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+    if let Some(raw) = borrowed_range(source, value)
+        && range.start <= raw.start
+        && raw.end <= range.end
+    {
+        return Some(vec![(0..raw.len(), raw)]);
+    }
     let raw = &source[range.clone()];
     let ticks = raw.bytes().take_while(|&b| b == b'`').count();
     if ticks == 0 {
@@ -437,23 +483,16 @@ pub(super) fn map_code(
     } else {
         return None;
     };
-    let mut anchors = Vec::new();
+    let mut runs = Vec::new();
     for (offset, raw) in pieces {
         let from = offset.max(trim);
         let to = (offset + raw.len()).min(trim + value.len());
         if from < to {
-            let display = normalized_len(&value[..from - trim]);
             let original = raw.start + from - offset;
-            map.literal(
-                row,
-                byte + display,
-                &value[from - trim..to - trim],
-                original,
-            );
-            anchors.push((original, display));
+            runs.push((from - trim..to - trim, original..original + to - from));
         }
     }
-    Some(anchors)
+    Some(runs)
 }
 
 fn code_pieces(

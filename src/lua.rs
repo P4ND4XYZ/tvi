@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod colorscheme;
+mod command;
 mod config;
 mod document_handle;
 mod json;
@@ -42,6 +43,16 @@ pub enum FileOpen {
     Pending,
 }
 
+#[derive(Clone)]
+pub(crate) enum VcsDiffError {
+    BasePathMissing,
+    Failed(String),
+}
+
+pub(crate) type VcsDiffResult = Result<usize, VcsDiffError>;
+
+pub struct VcsDiffCallback(Function);
+
 pub trait Host {
     fn current_view(&self) -> Result<u64, String>;
     fn notify(&self, message: &str);
@@ -57,6 +68,13 @@ pub trait Host {
         false
     }
     fn scroll_to_line(&self, view: u64, line: i64) -> Result<(), String>;
+    fn open_vcs_diff(
+        &self,
+        view: u64,
+        callback: Result<Option<VcsDiffCallback>, String>,
+    ) -> Result<bool, String>;
+    fn close_vcs_diff(&self, view: u64) -> Result<(), String>;
+    fn step_vcs_diff(&self, view: u64, reverse: bool) -> Result<bool, String>;
     fn pdf_zoom(&self, view: u64) -> Result<f64, String>;
     fn set_pdf_zoom(&self, view: u64, scale: f64) -> Result<(), String>;
     fn pan_pdf_x(&self, view: u64, columns: i64) -> Result<(), String>;
@@ -74,6 +92,7 @@ pub struct Runtime {
 struct State {
     host: Rc<dyn Host>,
     keymap: RefCell<Keymap>,
+    commands: RefCell<command::Commands>,
     colorscheme: RefCell<Colorscheme>,
     mappings: RefCell<Vec<RegistryKey>>,
     float: RefCell<Option<ActiveFloat>>,
@@ -98,6 +117,7 @@ impl Runtime {
             state: Rc::new(State {
                 host,
                 keymap: RefCell::default(),
+                commands: RefCell::default(),
                 colorscheme: RefCell::default(),
                 mappings: RefCell::default(),
                 float: RefCell::default(),
@@ -248,6 +268,7 @@ impl Runtime {
             )?,
         )?;
         tvi.set("keymap", keymap)?;
+        command::install(&self.lua, &tvi, Rc::downgrade(&self.state))?;
 
         let ui = self.lua.create_table()?;
         let state = Rc::downgrade(&self.state);
@@ -379,6 +400,31 @@ impl Runtime {
     pub fn forget_float(&self, float: u64) {
         self.state.forget_float(float);
         self.lua.expire_registry_values();
+    }
+
+    pub(crate) fn complete_vcs_diff(&self, callback: VcsDiffCallback, result: VcsDiffResult) {
+        let call = || -> mlua::Result<()> {
+            let VcsDiffCallback(function) = callback;
+            match result {
+                Ok(count) => function.call((count, Value::Nil)),
+                Err(error) => {
+                    let (kind, message) = match error {
+                        VcsDiffError::BasePathMissing => (
+                            "base_path_missing",
+                            "File not found in base revision.".into(),
+                        ),
+                        VcsDiffError::Failed(message) => ("comparison_failed", message),
+                    };
+                    let error = self.lua.create_table()?;
+                    error.set("kind", kind)?;
+                    error.set("message", message)?;
+                    function.call((Value::Nil, error))
+                }
+            }
+        };
+        if let Err(error) = call() {
+            log_failure("vcs_diff_callback", "continue", &error, None);
+        }
     }
 }
 

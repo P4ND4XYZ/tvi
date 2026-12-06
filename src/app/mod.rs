@@ -4,6 +4,7 @@ mod document;
 mod search;
 #[cfg(test)]
 mod test_support;
+pub(crate) mod vcs_diff;
 
 use std::{
     ops::Range,
@@ -11,12 +12,13 @@ use std::{
 };
 
 use command::Command;
+pub(crate) use command::is_builtin_command;
 pub(crate) use cursor::CursorCell;
 pub use cursor::CursorGrid;
 pub(crate) use document::PdfDocument;
 pub use document::{Document, DocumentLink};
-pub(crate) use search::PdfSearch;
 pub use search::{Direction, TextHit};
+pub(crate) use search::{PdfSearch, PreparedSearch, SearchQuery};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -79,6 +81,7 @@ pub struct App {
     prompt: String,
     notice: Option<String>,
     viewport: Viewport,
+    comparison: Option<vcs_diff::Active>,
     cursor: cursor::Cursor,
     help: bool,
     quit: bool,
@@ -111,6 +114,18 @@ pub trait ViewRows {
     fn anchor_at(&self, row: usize) -> Option<ViewAnchor>;
 
     fn row_at(&self, position: ViewAnchor) -> usize;
+
+    fn diff_anchor_at(&self, _row: usize) -> Option<vcs_diff::Anchor> {
+        None
+    }
+
+    fn diff_row_at(&self, _anchor: vcs_diff::Anchor, _work: ViewAnchor) -> Option<usize> {
+        None
+    }
+
+    fn diff_block_focus(&self, _block: usize) -> Option<Range<usize>> {
+        None
+    }
 
     fn cursor_grid(&self) -> Option<&CursorGrid> {
         None
@@ -188,6 +203,12 @@ struct Viewport {
     top: usize,
     anchor: ViewAnchor,
     height: usize,
+    diff_anchor: Option<vcs_diff::Anchor>,
+    diff_block: Option<usize>,
+    // An explicit working-side destination may not be the clamped top row.
+    diff_target: Option<usize>,
+    // Retain an explicitly centered line when entering or leaving the comparison.
+    line_target: Option<ViewAnchor>,
 }
 
 impl Viewport {
@@ -197,11 +218,33 @@ impl Viewport {
 
     fn reflow(&mut self, rows: &impl ViewRows, height: usize) {
         self.height = height;
-        self.top = rows.row_at(self.anchor).min(self.last_top(rows));
+        let position = self
+            .diff_anchor
+            .and_then(|anchor| rows.diff_row_at(anchor, self.anchor))
+            .unwrap_or_else(|| rows.row_at(self.anchor));
+        self.top = position.min(self.last_top(rows));
+        self.diff_block = rows.diff_anchor_at(position).map(|anchor| anchor.block);
+        if self.follows_diff_change()
+            && let Some(work) = rows.anchor_at(position)
+        {
+            self.anchor = work;
+        }
+    }
+
+    fn follows_diff_change(&self) -> bool {
+        self.diff_anchor
+            .is_some_and(|at| at.target == vcs_diff::AnchorTarget::Change)
+    }
+
+    fn logical_diff_block(&self) -> Option<usize> {
+        self.diff_target.or(self.diff_block)
     }
 
     fn show(&mut self, row: usize, rows: &impl ViewRows) {
         self.top = row.min(self.last_top(rows));
+        self.line_target = None;
+        self.diff_anchor = rows.diff_anchor_at(self.top);
+        self.diff_block = self.diff_anchor.map(|anchor| anchor.block);
         if let Some(anchor) = rows.anchor_at(self.top) {
             self.anchor = anchor;
         }
@@ -238,6 +281,9 @@ impl Viewport {
     fn search_target(&mut self, offset: usize, rows: &impl ViewRows) {
         // 実表示が末尾でクランプしても、リサイズでは一致の開始位置を維持する。
         self.anchor = ViewAnchor::text(offset);
+        self.diff_anchor = None;
+        self.diff_target = None;
+        self.line_target = None;
         self.reflow(rows, self.height);
     }
 }
@@ -252,6 +298,7 @@ impl App {
             prompt: String::new(),
             notice: None,
             viewport: Viewport::default(),
+            comparison: None,
             cursor: cursor::Cursor::default(),
             help: false,
             quit: false,
@@ -311,13 +358,19 @@ impl App {
         self.document.resolve_link(id)
     }
 
-    pub(crate) fn replace_document(&mut self, mut document: Document) {
+    pub(crate) fn replace_document(&mut self, document: Document) {
+        self.close_comparison();
+        self.replace_document_content(document);
+    }
+
+    fn replace_document_content(&mut self, mut document: Document) {
         document.inherit_search(&mut self.document);
         self.document = document;
         self.cursor = cursor::Cursor::default();
     }
 
     pub fn open_document(&mut self, document: Document) {
+        self.detach_comparison();
         self.display_epoch += 1;
         self.document.freeze_for_history();
         self.history.push(HistoryEntry {
@@ -349,6 +402,7 @@ impl App {
 
     pub(crate) fn jump_back(&mut self) {
         if let Some(entry) = self.history.pop() {
+            self.detach_comparison();
             self.display_epoch += 1;
             self.document = entry.document;
             self.viewport = Viewport {
@@ -421,7 +475,11 @@ impl App {
             md.search_mut().refresh_layout(rows);
         }
         self.viewport.reflow(rows, height);
-        self.sync_cursor(rows);
+        self.resolve_diff_origin(rows);
+        self.apply_diff_navigation(rows);
+        if !self.viewport.follows_diff_change() && !self.diff_cursor_detached() {
+            self.sync_cursor(rows);
+        }
     }
 
     pub(crate) fn reflow_current_height(&mut self, rows: &impl ViewRows) {
@@ -434,11 +492,15 @@ impl App {
 
     pub(crate) fn show_top_row(&mut self, rows: &impl ViewRows, row: usize) {
         self.viewport.show(row, rows);
+        self.viewport.diff_target = None;
     }
 
     pub(crate) fn center_row(&mut self, rows: &impl ViewRows, row: usize) {
         let top = row.saturating_sub(self.viewport.height / 2);
         self.viewport.show(top, rows);
+        self.viewport.line_target = rows.anchor_at(row);
+        self.viewport.diff_target = rows.diff_anchor_at(row).map(|anchor| anchor.block);
+        self.check_diff_navigation();
     }
 
     pub fn apply(&mut self, action: Action, rows: &impl ViewRows, text: &str) {
@@ -448,6 +510,9 @@ impl App {
             }
             return;
         }
+        let previous = (self.viewport.anchor, self.viewport.diff_anchor);
+        let previous_block = self.viewport.logical_diff_block();
+        let cursor = self.cursor_source();
         match (self.mode, action) {
             (Mode::Normal, Action::StartVisual | Action::StartVisualLine)
                 if self.document.markdown().is_some() =>
@@ -515,7 +580,11 @@ impl App {
                 self.prompt.clear();
                 self.mode = Mode::Normal;
             }
-            (Mode::Command, Action::Submit) => self.execute_command(),
+            (Mode::Command, Action::Submit) => {
+                if self.submit_command().is_some() {
+                    self.unknown_command();
+                }
+            }
             (Mode::Search(direction), Action::Submit) => {
                 let query = self.finish_search_input();
                 self.notice =
@@ -528,6 +597,35 @@ impl App {
                 }
             }
             _ => {}
+        }
+        let moved_view = previous != (self.viewport.anchor, self.viewport.diff_anchor);
+        if let Action::Move(_) = action
+            && (moved_view || cursor != self.cursor_source())
+        {
+            self.viewport.line_target = None;
+        }
+        if self.comparison.is_some()
+            && let Action::Move(motion) = action
+        {
+            let scroll = matches!(
+                motion,
+                Motion::HalfDown | Motion::HalfUp | Motion::PageDown | Motion::PageUp
+            );
+            if !scroll && cursor != self.cursor_source() {
+                if self.viewport.follows_diff_change() {
+                    self.viewport.show(self.viewport.top, rows);
+                }
+                self.viewport.diff_target = rows
+                    .cursor_grid()
+                    .and_then(|grid| self.cursor_cell(grid))
+                    .and_then(|cell| rows.diff_anchor_at(cell.row))
+                    .map(|anchor| anchor.block);
+            } else if moved_view {
+                self.viewport.diff_target = None;
+            }
+        }
+        if moved_view || previous_block != self.viewport.logical_diff_block() {
+            self.check_diff_navigation();
         }
     }
 
@@ -579,15 +677,22 @@ impl App {
         self.notice = None;
     }
 
-    fn execute_command(&mut self) {
+    /// Execute a built-in command, or return the unhandled input to the caller.
+    pub(crate) fn submit_command(&mut self) -> Option<String> {
+        debug_assert_eq!(self.mode, Mode::Command);
         self.mode = Mode::Normal;
-        match command::parse(&self.prompt) {
+        let input = std::mem::take(&mut self.prompt);
+        match command::parse(&input) {
             Some(Command::Quit) => self.quit = true,
             Some(Command::Help) => self.help = true,
             Some(Command::HideHighlights) => self.document.hide_highlights(),
-            None => self.notice = Some("Unknown command".into()),
+            None => return Some(input),
         }
-        self.prompt.clear();
+        None
+    }
+
+    pub(crate) fn unknown_command(&mut self) {
+        self.notice = Some("Unknown command".into());
     }
 }
 

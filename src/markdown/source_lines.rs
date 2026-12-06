@@ -74,6 +74,7 @@ pub(super) fn collect(
                     if let Some(row) = rows.next() {
                         map.table_source_lines.insert(row, first);
                         anchor(&mut positions, first, Some((row, 0)));
+                        map.mark_row(Some((row, 0)), range.start);
                         *cells = Some(display.line_starts[row]..display.line_starts[row + 1]);
                     } else {
                         *cells = None;
@@ -109,6 +110,7 @@ pub(super) fn collect(
                     if !part.is_empty() || source[range.clone()].starts_with('\n') {
                         let position = display.find_content(part, source);
                         anchor(&mut positions, (first + index).min(last), position);
+                        map.mark_row(position, start);
                         if let Some((row, byte)) = position {
                             if literal_lines {
                                 map.literal(row, byte, part, start);
@@ -123,6 +125,7 @@ pub(super) fn collect(
             Event::Code(value) => {
                 if let Some((row, byte)) = display.find_content(&value, source) {
                     anchor(&mut positions, first, Some((row, byte)));
+                    map.mark_row(Some((row, byte)), range.start);
                     let mapped = map_code(
                         &mut map,
                         (row, byte),
@@ -154,6 +157,7 @@ pub(super) fn collect(
                 };
                 if let Some((row, byte)) = display.find_content(&value, source) {
                     anchor(&mut positions, first, Some((row, byte)));
+                    map.mark_row(Some((row, byte)), range.start);
                     if source[range.clone()] == value {
                         map.literal(row, byte, &value, range.start);
                     }
@@ -178,6 +182,7 @@ pub(super) fn collect(
                 for (index, part) in rendered.lines().enumerate() {
                     let at = display.find_content(part, source);
                     anchor(&mut positions, (first + index).min(last), at);
+                    map.mark_row(at, start);
                     if literal && let Some((row, byte)) = at {
                         map.literal(row, byte, part, start);
                     }
@@ -187,15 +192,19 @@ pub(super) fn collect(
             Event::FootnoteReference(label) => {
                 let at = display.find(&format!("[{label}]"));
                 anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
                 map_footnote_label(&mut map, at, &label, source, range);
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 let at = display.find(&format!("[{label}]: "));
                 anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
                 map_footnote_label(&mut map, at, &label, source, range);
             }
             Event::Start(Tag::DefinitionListDefinition) => {
-                anchor(&mut positions, first, display.find(": "));
+                let at = display.find(": ");
+                anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
             }
             Event::Start(Tag::Link {
                 dest_url,
@@ -205,6 +214,7 @@ pub(super) fn collect(
             Event::End(TagEnd::Link) => {
                 if let Some((destination, link_type)) = links.pop() {
                     let (prefix, position) = display.link_destination(&destination);
+                    map.mark_row(prefix, range.start);
                     if let (Some((row, start)), Some((dest_row, dest))) = (prefix, position)
                         && row == dest_row
                     {
@@ -233,7 +243,9 @@ pub(super) fn collect(
                 link_type,
                 ..
             }) => {
-                anchor(&mut positions, first, display.image_prefix());
+                let at = display.image_prefix();
+                anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
                 images.push((dest_url, link_type, display.cursor));
             }
             Event::End(TagEnd::Image) => {
@@ -258,13 +270,17 @@ pub(super) fn collect(
             Event::Start(Tag::BlockQuote(kind)) => {
                 code_containers.push_quote();
                 if kind.is_some() {
-                    anchor(&mut positions, first, display.alert_header());
+                    let at = display.alert_header();
+                    anchor(&mut positions, first, at);
+                    map.mark_row(at, range.start);
                 }
             }
             Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => code_containers.pop(),
             Event::Start(Tag::Heading { level, .. }) => {
                 let marker = "#".repeat(level as usize) + " ";
-                anchor(&mut positions, first, display.find(&marker));
+                let at = display.find(&marker);
+                anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
             }
             Event::Start(Tag::List(start)) => lists.push(start),
             Event::End(TagEnd::List(_)) => {
@@ -280,17 +296,27 @@ pub(super) fn collect(
                 } else {
                     "- ".to_owned()
                 };
-                anchor(&mut positions, first, display.list_item(&marker));
+                let at = display.list_item(&marker);
+                anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
             }
             Event::Start(Tag::MetadataBlock(_)) => {
                 metadata = true;
-                anchor(&mut positions, first, display.find("---"));
+                let at = display.find("---");
+                anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
             }
             Event::End(TagEnd::MetadataBlock(_)) => {
                 metadata = false;
-                anchor(&mut positions, last, display.find("---"));
+                let at = display.find("---");
+                anchor(&mut positions, last, at);
+                map.mark_row(at, range.end.saturating_sub(1));
             }
-            Event::Rule => anchor(&mut positions, first, display.find("---")),
+            Event::Rule => {
+                let at = display.find("---");
+                anchor(&mut positions, first, at);
+                map.mark_row(at, range.start);
+            }
             Event::SoftBreak if !metadata => {
                 display.consume(" ");
             }
@@ -589,6 +615,7 @@ impl<'a> Display<'a> {
             }
         }
         let (open, byte, _) = fence?;
+        map.mark_row(Some((open, byte)), range.start);
         if diagram {
             // Retain the ordinary marker anchor for the hidden-line fallback.
             positions[first..=last].fill(Some((open, byte)));
@@ -609,6 +636,9 @@ impl<'a> Display<'a> {
                 let value = value.trim_end_matches(['\r', '\n']);
                 if row < close && self.ends_with(row, value) {
                     anchor(positions, *line, Some((row, 0)));
+                    if let Some(&source) = starts.get(*line) {
+                        map.mark_row(Some((row, 0)), source);
+                    }
                     // If highlighting dropped a row, equal text on a later row
                     // is not evidence of correspondence. Skip character mapping.
                     if close - open - 1 == body.len() {
@@ -631,6 +661,7 @@ impl<'a> Display<'a> {
             if fenced && last > body.last().map_or(first, |(line, _, _)| *line) {
                 anchor(positions, last, Some((close, 0)));
             }
+            map.mark_row(Some((close, 0)), range.end.saturating_sub(1));
         }
         None
     }

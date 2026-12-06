@@ -2,7 +2,7 @@
 
 [目次に戻る](../index.md)
 
-Luaでtviを設定し、キーの割り当てや本文ビューの操作を追加できます。
+Luaでtviを設定し、キーの割り当て、コマンド、本文ビューの操作を追加できます。
 
 ## 起動時の設定
 
@@ -20,6 +20,7 @@ Luaでtviを設定し、キーの割り当てや本文ビューの操作を追�
 | API | 動作 |
 |---|---|
 | `tvi.keymap.set(mode, keys, callback, opts)` | モード別にキーを登録する。`opts.desc` は操作の説明 |
+| `tvi.command.add(name, callback, opts?)` | COMMANDモードから実行する[コマンドを登録する](#コマンドの登録) |
 | `tvi.colorscheme.set(styles)` | [カラースキーム](colorscheme.md)全体を置き換える |
 | `tvi.ui.current_view()` | フロートではなく現在の本文ビューを取得する |
 | `tvi.ui.supports_pdf()` | このセッションで[PDF表示](pdf.md)に対応していれば `true` |
@@ -56,6 +57,14 @@ COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキ�
 - `view:cursor_position()` の座標はtvi表示領域左上を `(1,1)` とし、スクロールや折り返しを反映します。VISUALでは移動側の端点を指し、コールバック内から取得できます。PDF、入力欄、フロートやヘルプの表示中など、本文カーソルが見えないときは `nil` です。
 - `view:leave_visual()` は文字選択・行選択のどちらでも実際に解除したときだけ `true` を返します。NORMAL・COMMAND・SEARCHでは `false` を返して何も変えません。フロートは閉じません。閉じたビューではLuaエラーです。
 
+### コマンドの登録
+
+`name` は空白・制御文字・コロンを含まない1語です。組み込みコマンドとその別名（`q`・`quit`・`help`・`noh`・`nohlsearch`）、登録済みの名前、不正な引数はLuaエラーになります。登録が成功しても戻り値はありません。
+
+`opts.document_types` には、表示形式の `"md"`・`"pdf"` を配列で指定できます。ファイルの拡張子や入力モードではありません。`opts` または `document_types` を省略すると全形式が対象になり、`document_types` に空配列を指定すると対象形式はありません。
+
+`callback` は[コマンドの実行時](commands.md#luaで追加したコマンド)に引数なしで1回呼ばれ、戻り値は使われません。
+
 ### 文書ハンドル
 
 `view:document()` でハンドルを取得し、`doc:type()` で表示形式を確認してから形式別の操作を使います。
@@ -68,13 +77,31 @@ COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキ�
 | `doc:links()` | Markdown | 対象リンクを出現順に返す。各候補は `id`、`label`、`target` を持つ |
 | `doc:resolve_link(id)` | Markdown | リンク先の絶対パスを `path, nil`、失敗時は `nil, err` として返す。リンク先の存在は確認しない |
 | `doc:scroll_to_line(line)` | Markdown | 元ファイルの1始まりの行へ本文をスクロールする。指定行に選べる文字があればカーソルも移す。戻り値なし |
+| `doc:open_vcs_diff(opts?)` | Markdown | [差分表示](vcs-diff.md)を非同期で開く |
+| `doc:close_vcs_diff()` | Markdown | 差分表示を閉じるか、準備中の要求を取り消す。閉じていれば何もしない。戻り値なし |
+| `doc:next_diff()` / `doc:prev_diff()` | Markdown | 次／前の変更箇所を選ぶ。実際に選んだときだけ `true`。非表示、差分なし、指定方向の端では `false` |
 | `doc:zoom()` | PDF | 現在表示している倍率を返す。`1.0` は本文幅に合わせた表示 |
 | `doc:set_zoom(scale)` | PDF | 倍率の変更を要求する。受付時は `true, nil`、即時拒否は `false, err`。変更が反映されるまで `zoom()` は以前の倍率を返す |
 | `doc:pan_x(columns)` | PDF | 本文を横に移動する。Luaの整数型だけを受け付け、正は右、負は左、端で止まる。戻り値なし |
 
 Markdown専用メソッドはPDFハンドルになく、PDF専用メソッドはMarkdownハンドルにありません。
 文書ハンドルは取得元のビューでその文書を表示している間だけ有効です。
-無効なハンドルでは `path`・`project_root`・`resolve_link` は `nil, err`を返します。 `set_zoom` は `false, err`、`type`・`links`・`scroll_to_line`・`zoom`・`pan_x` はLuaエラーになります。
+無効なハンドルでは `path`・`project_root`・`resolve_link` は `nil, err` を返します。`set_zoom` と `open_vcs_diff` は `false, err`、他の文書メソッドはLuaエラーになります。
+
+### 差分表示の完了
+
+`doc:open_vcs_diff(opts?)` は新規受付時に `true, nil`、準備中・表示中に再度呼んだ場合は `false, nil`、即時拒否時は `false, err`（理由の文字列）を返します。重複した呼び出しでコールバックは置き換わりません。
+
+任意の `opts.on_complete(count, err)` は、最初の有効な表示状態が確定した後にUIスレッドで一度だけ呼ばれます。その中で文書メソッドを呼び出せます。
+フロートを表示していること自体では完了を保留しません。フロートのキー操作から比較を開き、完了コールバックでそのフロートを閉じることもできます。
+
+| 結果 | コールバックの引数 |
+|---|---|
+| 比較成功 | `count, nil`。連続する変更をまとめた箇所数。0件でも差分表示を開く |
+| 基準版に同じパスがない | `nil, {kind = "base_path_missing", message = "File not found in base revision."}`。通常表示のまま |
+| その他の失敗 | `nil, {kind = "comparison_failed", message = ...}`。通常表示のまま |
+
+初回の準備中に作業ファイルが再読み込みされた場合は、最新の比較結果にコールバックを引き継ぎます。初回完了後の保存、取り消し、文書の離脱で再度呼ぶことはありません。本体は比較結果を状態欄に通知しません。
 
 ### PDFの読み込み結果
 

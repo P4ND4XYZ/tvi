@@ -9,11 +9,12 @@ tviは端末でMarkdownやPDFを閲覧するビューアです。文書を開き
 | 文書 | 説明 |
 |---|---|
 | [Markdown表示](features/markdown.md) | UTF-8ファイルの読み込み・自動再読み込み、折り返し、ローカル画像とMermaidの図、起動時のエラー |
+| [Markdownの差分表示](features/vcs-diff.md) | チェックアウト版と作業ファイルを並べ、意味のある変更箇所を確認する |
 | [PDF表示](features/pdf.md) | 対応端末、開き方と初回表示、ページ送り、テキスト検索、Luaからの倍率変更と横移動 |
 | [文書内の移動](features/navigation.md) | Markdownの本文カーソル、語・空白区切りの移動、スクロール、リサイズ時の閲覧位置の保持 |
 | [動作モードと入力](features/modes.md) | NORMAL、VISUAL、COMMAND、SEARCHの役割と切り替え、Markdownの文字選択・行選択とコピー |
 | [検索](features/search.md) | Markdown・PDFの文字列検索、Markdownのカーソル下の語・選択本文の検索、移動とハイライト |
-| [コマンドと終了](features/commands.md) | コマンドによる終了、ヘルプ、検索ハイライトの解除、コマンドエラー |
+| [コマンドと終了](features/commands.md) | 終了、ヘルプ、検索ハイライトの解除、Luaで追加したコマンド、コマンドエラー |
 | [状態表示とヘルプ](features/status-help.md) | モードや閲覧位置の表示とキー一覧 |
 | [診断ログ](features/diagnostic-log.md) | 保存先、ローテーションと保持上限、記録するイベント、デバッグログの有効化 |
 | [文書間の移動と復帰](features/links.md) | 対象リンク、文書間の移動と閲覧履歴 |

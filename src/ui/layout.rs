@@ -1,10 +1,14 @@
 mod copy;
 mod cursor;
+pub(super) mod diff;
 pub(crate) mod pdf_marks;
 mod pdf_zoom;
+mod prepared;
 mod table;
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
+
+use image::DynamicImage;
 
 use ratatui::{
     Frame,
@@ -18,7 +22,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::images::PlacedImage;
 use crate::{
     app::{CursorCell, CursorGrid, ViewAnchor, ViewRows},
-    markdown::{DiagramSource, RenderedMarkdown, SourcePosition},
+    markdown::RenderedMarkdown,
     terminal::ImageMode,
 };
 
@@ -55,13 +59,12 @@ pub struct Layout<'a> {
     #[cfg(test)]
     search_len: usize,
     reflowed: Vec<(Range<usize>, Range<usize>)>,
-    source_positions: &'a [Option<SourcePosition>],
-    document: Option<&'a RenderedMarkdown>,
+    document: Option<prepared::Source<'a>>,
     cursor: Option<CursorGrid>,
-    diagram_sources: &'a [DiagramSource],
     logical_rows: Vec<usize>,
     images: Vec<PlacedImage>,
     pdf_raster: Option<pdf_zoom::Raster>,
+    pub(super) comparison: Option<Box<diff::Comparison<'a>>>,
 }
 
 // Four new tiles per frame: at most 128 KiB raw RGBA (under 180 KiB of
@@ -84,13 +87,12 @@ impl Layout<'static> {
             #[cfg(test)]
             search_len: 0,
             reflowed: Vec::new(),
-            source_positions: &[],
             document: None,
             cursor: None,
-            diagram_sources: &[],
             logical_rows: Vec::new(),
             images: Vec::new(),
             pdf_raster: None,
+            comparison: None,
         }
     }
 
@@ -175,6 +177,24 @@ impl<'a> Layout<'a> {
         images: &[Option<image::DynamicImage>],
         mode: ImageMode,
     ) -> Self {
+        Self::with_image_source(document, width, |i| images.get(i)?.as_ref(), mode)
+    }
+
+    pub(crate) fn with_shared_images(
+        document: &'a RenderedMarkdown,
+        width: u16,
+        images: &[Option<Arc<DynamicImage>>],
+        mode: ImageMode,
+    ) -> Self {
+        Self::with_image_source(document, width, |i| images.get(i)?.as_deref(), mode)
+    }
+
+    fn with_image_source<'image>(
+        document: &'a RenderedMarkdown,
+        width: u16,
+        mut image_at: impl FnMut(usize) -> Option<&'image DynamicImage>,
+        mode: ImageMode,
+    ) -> Self {
         let original = document.text();
         let mut layout = Self {
             text: Text::default().style(original.style),
@@ -182,13 +202,12 @@ impl<'a> Layout<'a> {
             #[cfg(test)]
             search_len: document.search_text().len(),
             reflowed: Vec::new(),
-            source_positions: &document.source_positions,
-            document: Some(document),
+            document: Some(prepared::Source::Borrowed(document)),
             cursor: None,
-            diagram_sources: &document.diagram_sources,
             logical_rows: Vec::with_capacity(original.lines.len() + 1),
             images: Vec::new(),
             pdf_raster: None,
+            comparison: None,
         };
         if width != 0 {
             let mut placements = document.images.iter().peekable();
@@ -229,7 +248,7 @@ impl<'a> Layout<'a> {
                 let placement = placements.next_if(|placement| placement.line == index);
                 let mut skip = 0;
                 if let Some(placement) = placement
-                    && let Some(Some(image)) = images.get(placement.image)
+                    && let Some(image) = image_at(placement.image)
                     && let Some(image) = PlacedImage::new(image, width, layout.rows.len(), mode)
                 {
                     for row in 0..image.height() {
@@ -263,7 +282,7 @@ impl<'a> Layout<'a> {
     }
 
     pub(crate) fn cursor_for_source_line(&self, line: usize) -> Option<CursorCell> {
-        let bytes = self.document?.source_map.line(line)?;
+        let bytes = self.document.as_deref()?.source_map.line(line)?;
         self.cursor.as_ref()?.on_source_line(bytes.start, bytes.end)
     }
 
@@ -271,14 +290,15 @@ impl<'a> Layout<'a> {
         if self.rows.is_empty() {
             return None;
         }
-        let last = self.source_positions.len().checked_sub(1)?;
+        let positions = &self.document.as_deref()?.source_positions;
+        let last = positions.len().checked_sub(1)?;
         let line = line.min(last);
         if let Some(row) = self.row_in_diagram(line) {
             return Some(row);
         }
-        if let Some(position) = self.source_positions[line..].iter().flatten().next() {
+        if let Some(position) = positions[line..].iter().flatten().next() {
             let start = self.logical_rows[position.line];
-            let end = self.logical_rows[position.line + 1];
+            let end = self.logical_row_end(position.line);
             if self.rows[start].anchor.byte == position.byte {
                 return Some(start);
             }
@@ -293,19 +313,27 @@ impl<'a> Layout<'a> {
                     .map_or(start, |row| start + row),
             );
         }
-        self.source_positions[..line]
+        positions[..line]
             .iter()
             .rev()
             .flatten()
             .next()
-            .map(|position| self.logical_rows[position.line + 1] - 1)
+            .map(|position| self.logical_row_end(position.line) - 1)
+    }
+
+    fn logical_row_end(&self, line: usize) -> usize {
+        let end = self.logical_rows[line + 1];
+        self.comparison.as_ref().map_or(end, |comparison| {
+            comparison
+                .last_work_before(end)
+                .map_or(end, |last| last + 1)
+        })
     }
 
     fn row_in_diagram(&self, line: usize) -> Option<usize> {
-        let index = self
-            .diagram_sources
-            .partition_point(|diagram| *diagram.source_lines.end() < line);
-        let diagram = self.diagram_sources.get(index)?;
+        let diagrams = &self.document.as_deref()?.diagram_sources;
+        let index = diagrams.partition_point(|diagram| *diagram.source_lines.end() < line);
+        let diagram = diagrams.get(index)?;
         if !diagram.source_lines.contains(&line) {
             return None;
         }
@@ -544,7 +572,9 @@ impl<'a> Layout<'a> {
 
 impl ViewRows for Layout<'_> {
     fn body_search_text(&self) -> &str {
-        self.document.map_or("", RenderedMarkdown::search_text)
+        self.document
+            .as_deref()
+            .map_or("", RenderedMarkdown::search_text)
     }
 
     fn selection_query(
@@ -577,13 +607,34 @@ impl ViewRows for Layout<'_> {
     }
 
     fn anchor_at(&self, row: usize) -> Option<ViewAnchor> {
-        self.rows.get(row).map(|row| row.anchor)
+        let at = if let Some(comparison) = &self.comparison {
+            comparison.near_work_row(row)?
+        } else {
+            row
+        };
+        self.rows.get(at).map(|row| row.anchor)
     }
 
     fn row_at(&self, position: ViewAnchor) -> usize {
         // 表は、先行列の続きより後続列の先頭が上に来ることがある。
-        self.table_row_at(position.byte)
-            .unwrap_or_else(|| self.row_at_ordered(position))
+        self.table_row_at(position.byte).unwrap_or_else(|| {
+            self.comparison.as_ref().map_or_else(
+                || self.row_at_ordered(position),
+                |comparison| comparison.work_row_at(&self.rows, position),
+            )
+        })
+    }
+
+    fn diff_anchor_at(&self, row: usize) -> Option<crate::app::vcs_diff::Anchor> {
+        self.comparison.as_ref()?.anchor_at(row)
+    }
+
+    fn diff_row_at(&self, anchor: crate::app::vcs_diff::Anchor, work: ViewAnchor) -> Option<usize> {
+        self.comparison.as_ref()?.row_at(anchor, self.row_at(work))
+    }
+
+    fn diff_block_focus(&self, block: usize) -> Option<Range<usize>> {
+        self.comparison.as_ref()?.block_focus(block)
     }
 }
 

@@ -3,7 +3,10 @@ use std::{
     collections::BTreeMap,
     io,
     ops::Range,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -11,10 +14,14 @@ use image::DynamicImage;
 use serde_json::json;
 
 use crate::{
-    app::{App, Document},
+    app::{App, Document, PreparedSearch},
     images::{self, Budget},
     logging::{self, Level},
-    markdown::{MarkdownResources, RenderedMarkdown, mermaid::extract, tui_markdown::TuiMarkdown},
+    markdown::{
+        MarkdownResources, RenderedMarkdown,
+        mermaid::{Diagram, extract},
+        tui_markdown::TuiMarkdown,
+    },
     mermaid::{Conversion, Failure, Mermaid, RasterLimits, TimeoutScope},
     terminal::ImageMode,
     ui::kitty_image_bounds,
@@ -67,9 +74,11 @@ pub(super) struct Target {
     pub viewport: Viewport,
 }
 
+#[derive(Clone)]
 pub(super) struct PreparedDisplay {
-    pub document: RenderedMarkdown,
-    pub images: Vec<Option<DynamicImage>>,
+    pub document: Arc<RenderedMarkdown>,
+    pub images: Vec<Option<Arc<DynamicImage>>>,
+    diagrams: Arc<[Diagram]>,
     placements: Vec<Placement>,
     raster_sizes: BTreeMap<usize, Viewport>,
     budget: Budget,
@@ -78,6 +87,17 @@ pub(super) struct PreparedDisplay {
 }
 
 impl PreparedDisplay {
+    pub(super) fn fork_for_updates(&self) -> Self {
+        let copy = self.clone();
+        copy.mermaid_failures.set(0);
+        copy
+    }
+
+    pub(super) fn inherit_notices(&self, previous: &Self) {
+        self.mermaid_failures
+            .set(self.mermaid_failures.get() + previous.mermaid_failures.replace(0));
+    }
+
     #[cfg(test)]
     fn has_pending_mermaid(&self) -> bool {
         self.batch.is_some()
@@ -111,19 +131,21 @@ impl PreparedDisplay {
                     removed.extend(range.cloned());
                     self.budget.charge(&image);
                     *slot = Some(self.images.len());
-                    self.images.push(Some(image));
+                    self.images.push(Some(Arc::new(image)));
                     self.raster_sizes.insert(*ordinal, viewport);
                 }
             }
         }
         resources.successful_diagrams = Some(successful(&self.placements));
-        self.document = TuiMarkdown.render_with_diagrams(markdown, 0, resources, &self.placements);
+        self.document =
+            Arc::new(TuiMarkdown.render_with_diagrams(markdown, 0, resources, &self.placements));
         removed
     }
 }
 
 type Placement = (usize, Option<usize>);
 
+#[derive(Clone)]
 struct Batch {
     started: Arc<OnceLock<Instant>>,
     name: String,
@@ -206,20 +228,64 @@ pub(super) fn prepare(app: &mut App, mode: ImageMode, render_mermaid: bool) -> P
     let Some((path, markdown, resources)) = Document::markdown_display_input(app) else {
         unreachable!("only Markdown documents use Markdown preparation");
     };
+    let (display, expansion) = prepare_input(path, markdown, resources, mode, render_mermaid);
+    expansion.apply(app, display.document.search_text());
+    display
+}
+
+pub(super) struct Expansion {
+    ranges: Vec<Range<usize>>,
+    uncertain: bool,
+}
+
+impl Expansion {
+    pub(super) fn apply(self, app: &mut App, search_text: &str) {
+        Document::restore_display_positions(app, search_text, &self.ranges, self.uncertain);
+    }
+
+    pub(super) fn apply_prepared(self, app: &mut App, len: usize, search: PreparedSearch) {
+        Document::install_prepared_expansion(app, search, &self.ranges, len);
+    }
+}
+
+pub(super) fn prepare_document(
+    document: &mut Document,
+    mode: ImageMode,
+    render_mermaid: bool,
+) -> (PreparedDisplay, Expansion) {
+    let (path, markdown, resources) = document.display_input().expect("Markdown preparation");
+    prepare_input(path, markdown, resources, mode, render_mermaid)
+}
+
+fn prepare_input(
+    path: &std::path::Path,
+    markdown: &str,
+    resources: &mut MarkdownResources,
+    mode: ImageMode,
+    render_mermaid: bool,
+) -> (PreparedDisplay, Expansion) {
     let mut budget = Budget::default();
     // Local images keep their original indices and have priority in the shared budget.
     let images = if mode == ImageMode::Text {
         Vec::new()
     } else {
         images::load(path, &resources.images, &mut budget)
+            .into_iter()
+            .map(|image| image.map(Arc::new))
+            .collect()
     };
     let render_mermaid = render_mermaid && mode != ImageMode::Text;
     let previous = resources.successful_diagrams.take();
     let pending = std::mem::take(&mut resources.pending_diagrams);
     let unshown = std::mem::take(&mut resources.unshown_diagrams);
     let mut placements = Vec::new();
-    if render_mermaid || previous.as_ref().is_some_and(|ids| !ids.is_empty()) {
-        for diagram in extract(markdown) {
+    let diagrams = if render_mermaid || previous.as_ref().is_some_and(|ids| !ids.is_empty()) {
+        extract(markdown)
+    } else {
+        Vec::new()
+    };
+    {
+        for diagram in &diagrams {
             let ordinal = diagram.ordinal;
             let shown = previous
                 .as_ref()
@@ -267,21 +333,23 @@ pub(super) fn prepare(app: &mut App, mode: ImageMode, render_mermaid: bool) -> P
     resources.successful_diagrams = Some(Vec::new());
     let failures = batch.failures;
     let batch = (remaining(resources) != 0).then_some(batch);
-    Document::restore_display_positions(
-        app,
-        document.search_text(),
-        &expansions,
-        previous.is_some() && uncertain,
-    );
-    PreparedDisplay {
-        document,
+    let display = PreparedDisplay {
+        document: Arc::new(document),
         images,
+        diagrams: diagrams.into(),
         placements,
         raster_sizes: BTreeMap::new(),
         budget,
         batch,
         mermaid_failures: Cell::new(failures),
-    }
+    };
+    (
+        display,
+        Expansion {
+            ranges: expansions,
+            uncertain: previous.is_some() && uncertain,
+        },
+    )
 }
 
 pub(super) fn queue(
@@ -299,23 +367,28 @@ pub(super) fn queue(
     {
         return;
     }
-    let Some((_, markdown, resources)) = Document::markdown_display_input(app) else {
+    let Some((_, _, resources)) = Document::markdown_display_input(app) else {
         return;
     };
     let mut initial = Vec::new();
     let mut replacements = Vec::new();
-    for diagram in extract(markdown) {
+    for diagram in display.diagrams.iter() {
         let ordinal = diagram.ordinal;
+        let owned = || Diagram {
+            ordinal,
+            line: diagram.line,
+            source: diagram.source.clone(),
+        };
         if resources.pending_diagrams.binary_search(&ordinal).is_ok() {
-            initial.push((diagram, Kind::Initial));
+            initial.push((owned(), Kind::Initial));
         } else if resources.unshown_diagrams.binary_search(&ordinal).is_ok() {
-            initial.push((diagram, Kind::Restore));
+            initial.push((owned(), Kind::Restore));
         } else if display
             .raster_sizes
             .get(&ordinal)
             .is_some_and(|&size| size != target.viewport)
         {
-            replacements.push(diagram);
+            replacements.push(owned());
         }
     }
     if !initial.is_empty() || !replacements.is_empty() {
@@ -352,34 +425,64 @@ fn pending_ids(resources: &mut MarkdownResources, kind: Kind) -> &mut Vec<usize>
     }
 }
 
+pub(super) struct RecordedOutcomes {
+    pub target: Target,
+    outcomes: Vec<(usize, Kind, Result<(), Failure>)>,
+}
+
+impl RecordedOutcomes {
+    pub(super) fn of(updates: &Updates) -> Self {
+        Self {
+            target: updates.target,
+            outcomes: updates
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Diagram {
+                        ordinal,
+                        kind,
+                        conversion,
+                        ..
+                    } if *kind != Kind::Replace => Some((
+                        *ordinal,
+                        *kind,
+                        conversion.result.as_ref().map(|_| ()).map_err(|e| *e),
+                    )),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(super) fn archive_completed(
     resources: &mut MarkdownResources,
+    staged: Option<RecordedOutcomes>,
     completed: impl IntoIterator<Item = Updates>,
 ) {
+    let outcomes = staged
+        .into_iter()
+        .chain(
+            completed
+                .into_iter()
+                .map(|updates| RecordedOutcomes::of(&updates)),
+        )
+        .flat_map(|record| record.outcomes);
     let mut successes = Vec::new();
-    for event in completed.into_iter().flat_map(|updates| updates.events) {
-        if let Event::Diagram {
-            ordinal,
-            kind,
-            conversion,
-            ..
-        } = event
-            && kind != Kind::Replace
-        {
-            let ids = pending_ids(resources, kind);
-            let Ok(pending) = ids.binary_search(&ordinal) else {
-                continue;
-            };
-            ids.remove(pending);
-            match conversion.result {
-                Ok(_) => successes.push(ordinal),
-                Err(Failure::Timeout(TimeoutScope::Document)) => {
-                    resources.pending_diagrams.clear();
-                    resources.unshown_diagrams.clear();
-                    break;
-                }
-                Err(_) => {}
+    for (ordinal, kind, result) in outcomes {
+        let ids = pending_ids(resources, kind);
+        let Ok(pending) = ids.binary_search(&ordinal) else {
+            continue;
+        };
+        ids.remove(pending);
+        match result {
+            Ok(()) => successes.push(ordinal),
+            Err(Failure::Timeout(TimeoutScope::Document)) => {
+                resources.pending_diagrams.clear();
+                resources.unshown_diagrams.clear();
+                break;
             }
+            Err(_) => {}
         }
     }
     if !successes.is_empty() {
@@ -392,7 +495,53 @@ pub(super) fn publish(app: &mut App, display: &mut PreparedDisplay, updates: Upd
     let Some((path, markdown, resources)) = Document::markdown_display_input(app) else {
         return;
     };
+    let effects = publish_input(path, markdown, resources, display, updates);
+    effects.apply(app, display.document.search_text());
+}
+
+pub(super) struct DiagramEffects {
+    removed: Vec<Range<usize>>,
+    credit: (Arc<AtomicUsize>, usize),
+}
+
+impl DiagramEffects {
+    pub(super) fn apply(self, app: &mut App, text: &str) {
+        if !self.removed.is_empty() {
+            Document::collapse_diagram_positions(app, text, &self.removed);
+        }
+        self.credit.0.fetch_add(self.credit.1, Ordering::Release);
+    }
+
+    pub(super) fn changes_text(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
+    pub(super) fn apply_prepared(self, app: &mut App, search: Option<PreparedSearch>) {
+        if let Some(search) = search {
+            Document::install_prepared_collapse(app, search, &self.removed);
+        }
+        self.credit.0.fetch_add(self.credit.1, Ordering::Release);
+    }
+}
+
+pub(super) fn publish_document(
+    document: &mut Document,
+    display: &mut PreparedDisplay,
+    updates: Updates,
+) -> DiagramEffects {
+    let (path, markdown, resources) = document.display_input().expect("Markdown update");
+    publish_input(path, markdown, resources, display, updates)
+}
+
+fn publish_input(
+    path: &std::path::Path,
+    markdown: &str,
+    resources: &mut MarkdownResources,
+    display: &mut PreparedDisplay,
+    updates: Updates,
+) -> DiagramEffects {
     let mut added = Vec::new();
+    let mut freed = 0;
     let viewport = updates.target.viewport;
     for event in updates.events {
         match event {
@@ -412,12 +561,12 @@ pub(super) fn publish(app: &mut App, display: &mut PreparedDisplay, updates: Upd
                         .expect("replacement has a displayed slot in this epoch");
                     display.budget.charge(&image);
                     let old = display.images[slot]
-                        .replace(image)
+                        .replace(Arc::new(image))
                         .expect("displayed slot has pixels");
                     let released = old.as_bytes().len();
                     drop(old);
                     display.budget.release(released);
-                    updates.released.fetch_add(released, Ordering::Release);
+                    freed += released;
                     display.raster_sizes.insert(ordinal, viewport);
                 }
                 Err(Failure::Timeout(scope)) => logging::emit(
@@ -503,8 +652,9 @@ pub(super) fn publish(app: &mut App, display: &mut PreparedDisplay, updates: Upd
             .set(display.mermaid_failures.get() + batch.failures);
     }
     let removed = display.place_completed(markdown, resources, added, viewport);
-    if !removed.is_empty() {
-        Document::collapse_diagram_positions(app, display.document.search_text(), &removed);
+    DiagramEffects {
+        removed,
+        credit: (updates.released, freed),
     }
 }
 
@@ -631,8 +781,12 @@ mod tests {
             .draw(|frame| {
                 let area = frame.area();
                 let display = state.prepare_markdown_frame(area.as_size(), mode, cells);
-                let layout =
-                    Layout::with_images(&display.document, area.width, &display.images, mode);
+                let layout = Layout::with_shared_images(
+                    &display.document,
+                    area.width,
+                    &display.images,
+                    mode,
+                );
                 layout.draw_images(frame, area, 0);
                 let ids = layout.transmitted_ids().collect();
                 drop(layout);
@@ -685,7 +839,7 @@ mod tests {
             });
             let mut state = session(&path, renderer);
             let before = state.display();
-            let layout = Layout::with_images(&before.document, 16, &before.images, MODE);
+            let layout = Layout::with_shared_images(&before.document, 16, &before.images, MODE);
             let text = before.document.search_text();
             state.app.reflow(&layout, 1);
             state.apply(Action::StartSearch(Direction::Forward), &layout, text);
@@ -790,7 +944,7 @@ mod tests {
         let natural = fs::read_to_string(&saved[0]).unwrap();
         assert!(natural.contains("<svg") && natural.contains("http://www.w3.org/2000/svg"));
 
-        let layout = Layout::with_images(&shown.document, 5, &shown.images, MODE);
+        let layout = Layout::with_shared_images(&shown.document, 5, &shown.images, MODE);
         let rows = u16::try_from(layout.rows().len()).unwrap();
         let mut terminal = Terminal::new(TestBackend::new(5, rows)).unwrap();
         assert_eq!(layout.transmitted_ids().count(), 0);
@@ -847,7 +1001,7 @@ mod tests {
             [255, 0, 0, 255]
         );
         assert_eq!(fs::read_to_string(&saved[0]).unwrap(), marker);
-        let layout = Layout::with_images(&resized.document, 40, &resized.images, MODE);
+        let layout = Layout::with_shared_images(&resized.document, 40, &resized.images, MODE);
         let text = resized.document.search_text();
         state.app.reflow(&layout, 1);
         state.apply(Action::StartSearch(Direction::Forward), &layout, text);
@@ -1028,7 +1182,7 @@ mod tests {
         let initial = state.display();
         let text = initial.document.search_text();
         assert!(text.contains("gate"));
-        let layout = Layout::with_images(&initial.document, 40, &initial.images, MODE);
+        let layout = Layout::with_shared_images(&initial.document, 40, &initial.images, MODE);
         state.app.reflow(&layout, 1);
         state.apply(Action::Move(Motion::LineDown), &layout, text);
         state.apply(Action::StartSearch(Direction::Forward), &layout, text);
@@ -1064,7 +1218,7 @@ mod tests {
 
     fn assert_position(state: &mut Session, display: &PreparedDisplay) {
         let text = display.document.search_text();
-        let layout = Layout::with_images(&display.document, 40, &display.images, MODE);
+        let layout = Layout::with_shared_images(&display.document, 40, &display.images, MODE);
         state.app.reflow(&layout, 1);
         assert_eq!(
             layout.anchor_at(state.app.top_row()).unwrap().byte,

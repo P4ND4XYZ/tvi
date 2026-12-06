@@ -2,7 +2,7 @@ use std::{path::PathBuf, rc::Weak};
 
 use mlua::{AnyUserData, Error, Lua, Table, UserData, UserDataMethods, Value};
 
-use super::{Host, State, ViewHandle, live_state};
+use super::{Host, State, VcsDiffCallback, ViewHandle, live_state};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentKind {
@@ -129,6 +129,42 @@ impl UserData for MarkdownHandle {
                 .with_host(|host, view| host.scroll_to_line(view, line))
                 .map_err(Error::runtime)
         });
+        methods.add_method("open_vcs_diff", |_, doc, opts: Value| {
+            let result = doc
+                .0
+                .with_host(|host, view| host.open_vcs_diff(view, vcs_diff_callback(opts)));
+            Ok(match result {
+                Ok(started) => (started, None),
+                Err(error) => (false, Some(error)),
+            })
+        });
+        methods.add_method("close_vcs_diff", |_, doc, ()| {
+            doc.0
+                .with_host(|host, view| host.close_vcs_diff(view))
+                .map_err(Error::runtime)
+        });
+        for (name, reverse) in [("next_diff", false), ("prev_diff", true)] {
+            methods.add_method(name, move |_, doc, ()| {
+                doc.0
+                    .with_host(|host, view| host.step_vcs_diff(view, reverse))
+                    .map_err(Error::runtime)
+            });
+        }
+    }
+}
+
+fn vcs_diff_callback(opts: Value) -> Result<Option<VcsDiffCallback>, String> {
+    let value = match opts {
+        Value::Nil => return Ok(None),
+        Value::Table(opts) => opts
+            .raw_get("on_complete")
+            .map_err(|error| error.to_string())?,
+        _ => return Err("open_vcs_diff: opts must be a table".into()),
+    };
+    match value {
+        Value::Nil => Ok(None),
+        Value::Function(callback) => Ok(Some(VcsDiffCallback(callback))),
+        _ => Err("open_vcs_diff: on_complete must be a function".into()),
     }
 }
 

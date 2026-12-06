@@ -5,6 +5,7 @@ use std::{
     path::{self, Path, PathBuf},
     rc::Rc,
     string::FromUtf8Error,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,10 +13,10 @@ use crossterm::event::{KeyEvent, KeyEventKind};
 use ratatui::layout::{Position, Size};
 
 use crate::{
-    app::{Action, App, Document, Mode, ViewRows},
+    app::{Action, App, Direction, Document, Mode, ViewRows},
     files,
     logging::{self, Level},
-    lua::{DocumentInfo, DocumentKind, FileOpen, Host, LuaLink, Runtime},
+    lua::{DocumentInfo, DocumentKind, FileOpen, Host, LuaLink, Runtime, VcsDiffCallback},
     markdown::{MarkdownRenderer, SourceSpan, tui_markdown::TuiMarkdown},
     pdf::{self as pdf_format, Failure as PdfFailure},
     terminal::{self, CellSizeStatus, ImageMode, Screen},
@@ -28,11 +29,17 @@ use crate::{
 };
 
 #[cfg(test)]
+use crate::app::vcs_diff::Snapshot as DiffSnapshot;
+#[cfg(test)]
 use crate::images;
 
 mod clipboard;
+#[cfg(test)]
+#[path = "ui/tests/diff_view.rs"]
+mod diff_view;
 mod mermaid;
 mod pdf;
+mod vcs_diff;
 mod watch;
 
 const BODY_VIEW: u64 = 1;
@@ -50,6 +57,7 @@ struct Session {
     mermaid_received: Option<mermaid::Updates>,
     prepared: Option<(u64, Rc<mermaid::PreparedDisplay>)>,
     reload_positions: Option<u64>,
+    vcs_diff: vcs_diff::Comparison,
     source_scroll: Option<(u64, usize)>,
     drawn_cursor: Option<DrawnCursor>,
     pdf: pdf::Jobs,
@@ -104,6 +112,7 @@ impl Session {
             mermaid_received: None,
             prepared: None,
             reload_positions: None,
+            vcs_diff: vcs_diff::Comparison::default(),
             source_scroll: None,
             drawn_cursor: None,
             pdf: pdf::Jobs::default(),
@@ -160,6 +169,7 @@ impl Session {
         self.app.apply(action, rows, text);
         if self.app.display_epoch() != epoch {
             self.clear_markdown();
+            self.vcs_diff.depart(self.app.display_epoch());
         }
     }
 
@@ -200,13 +210,16 @@ impl Session {
     }
 
     fn archive_markdown(&mut self, id: u64) {
+        let staged = self.vcs_diff.staged_outcomes(id);
+        self.vcs_diff.depart(self.app.display_epoch());
         let received = self.mermaid_received.take();
         let completed = self.mermaid_jobs.cancel_for_history();
         let target = self.mermaid_target.take();
         if let Some(resources) = Document::departing_markdown_resources(&mut self.app, id) {
-            // Received events precede any handoffs still waiting in the worker's queue.
+            // Preserve the order: staging, received handoff, then worker queue.
             mermaid::archive_completed(
                 resources,
+                staged.filter(|outcomes| Some(outcomes.target) == target),
                 received
                     .into_iter()
                     .chain(completed)
@@ -322,6 +335,16 @@ impl Session {
     }
 
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>, layout: &Layout<'_>, runtime: &Runtime) {
+        self.draw_with_images(frame, layout, runtime, true);
+    }
+
+    fn draw_with_images(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        layout: &Layout<'_>,
+        runtime: &Runtime,
+        images_match: bool,
+    ) {
         let area = frame.area();
         let body = ui::body_area(area, self.app.mode());
         self.app.reflow(layout, usize::from(body.height));
@@ -345,13 +368,14 @@ impl Session {
             });
         let overlay = runtime.overlay();
         let overlay_area = overlay.as_ref().map(|overlay| overlay.area(body));
-        ui::draw(
+        ui::draw_with_images(
             frame,
             &self.app,
             layout,
             float_active,
             overlay_area,
             &scheme,
+            images_match,
         );
         if let Some(overlay) = overlay {
             overlay.draw(frame, body, &scheme);
@@ -396,7 +420,16 @@ impl Session {
         self.app.mode() == Mode::Normal && !self.app.help_open() && self.floats.active().is_none()
     }
 
+    fn document_kind(&self) -> DocumentKind {
+        if self.app.document().as_pdf().is_some() {
+            DocumentKind::Pdf
+        } else {
+            DocumentKind::Markdown
+        }
+    }
+
     fn restore_after_init_error(&mut self, error: &str) {
+        self.close_vcs_diff();
         self.clear_markdown();
         self.source_scroll = None;
         self.pdf.reset();
@@ -479,6 +512,10 @@ fn load_document(path: &Path) -> Result<Document, ReadDocumentError> {
 }
 
 fn document_from_markdown(path: &Path, markdown: String) -> Document {
+    document_from_shared_markdown(path, Arc::new(markdown))
+}
+
+fn document_from_shared_markdown(path: &Path, markdown: Arc<String>) -> Document {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -489,7 +526,7 @@ fn document_from_markdown(path: &Path, markdown: String) -> Document {
         .into_iter()
         .map(|link| (link.label, link.target))
         .collect();
-    Document::new(name, markdown, path.to_owned(), links).with_resources(resources)
+    Document::with_markdown_text(name, markdown, path.to_owned(), links).with_resources(resources)
 }
 
 fn require_regular_file(path: &Path) -> io::Result<()> {
@@ -540,15 +577,9 @@ impl Host for RefCell<Session> {
     fn document(&self, view: u64) -> Result<Option<DocumentInfo>, String> {
         validate_view(view)?;
         let session = self.borrow();
-        let app = &session.app;
-        let kind = if app.document().as_pdf().is_some() {
-            DocumentKind::Pdf
-        } else {
-            DocumentKind::Markdown
-        };
         Ok(Some(DocumentInfo {
-            epoch: app.display_epoch(),
-            kind,
+            epoch: session.app.display_epoch(),
+            kind: session.document_kind(),
         }))
     }
 
@@ -719,6 +750,32 @@ impl Host for RefCell<Session> {
         Ok(())
     }
 
+    fn open_vcs_diff(
+        &self,
+        view: u64,
+        callback: Result<Option<VcsDiffCallback>, String>,
+    ) -> Result<bool, String> {
+        validate_view(view)?;
+        self.borrow_mut().open_vcs_diff(callback)
+    }
+
+    fn close_vcs_diff(&self, view: u64) -> Result<(), String> {
+        validate_view(view)?;
+        self.borrow_mut().close_vcs_diff();
+        Ok(())
+    }
+
+    fn step_vcs_diff(&self, view: u64, reverse: bool) -> Result<bool, String> {
+        validate_view(view)?;
+        let direction = if reverse {
+            Direction::Backward
+        } else {
+            Direction::Forward
+        };
+        let mut state = self.borrow_mut();
+        Ok(state.vcs_diff.can_navigate() && state.app.step_comparison(direction))
+    }
+
     fn open_float(&self, view: u64, options: FloatOptions) -> Result<u64, String> {
         validate_view(view)?;
         let mut state = self.borrow_mut();
@@ -801,7 +858,11 @@ fn run_app(
     let mut previous_size = size;
     while !terminal_input.exit_requested() && !session.borrow().app.should_quit() {
         let now = Instant::now();
-        reload.poll(&mut session.borrow_mut(), now, keys.busy(now));
+        // A result polled after the watcher gets its first frame before the next
+        // reload or input round, so re-entrant Lua sees its matching layout.
+        if !session.borrow().vcs_diff.awaiting_frame() {
+            reload.poll(&mut session.borrow_mut(), now, keys.busy(now));
+        }
         run_document(
             screen,
             terminal_input,
@@ -832,7 +893,7 @@ fn run_document(
     )?;
     let mut image_mode = terminal_input.image_mode();
     let mut width = size.width;
-    let (document_id, epoch, markdown, wants_mermaid) = {
+    let (document_id, epoch, markdown, wants_mermaid, comparison, owned) = {
         let mut state = session.borrow_mut();
         let markdown = state.app.document().as_pdf().is_none();
         let wants_mermaid = markdown && state.display().watches_mermaid_viewport();
@@ -841,20 +902,30 @@ fn run_document(
             state.app.display_epoch(),
             markdown,
             wants_mermaid,
+            state.app.comparison().cloned(),
+            state.vcs_diff.frame().cloned(),
         )
+    };
+    let work_width = |width| {
+        if comparison.is_some() {
+            ui::comparison_work_width(width)
+        } else {
+            width
+        }
     };
     if wants_mermaid {
         observe_terminal_size(terminal_input, previous_size, size);
     }
     let viewport = wants_mermaid
-        .then(|| confirmed_mermaid_viewport(terminal_input, width))
+        .then(|| confirmed_mermaid_viewport(terminal_input, work_width(width)))
         .flatten();
     session.borrow_mut().sync_mermaid_viewport(viewport);
     let mut viewport_changed = false;
     let mut mermaid_stale = |input: &mut terminal::Input, columns| {
         // Once the request lost its confirmed geometry, do not accept its handoff
         // even if the terminal reports the same dimensions again immediately.
-        viewport_changed |= wants_mermaid && confirmed_mermaid_viewport(input, columns) != viewport;
+        viewport_changed |=
+            wants_mermaid && confirmed_mermaid_viewport(input, work_width(columns)) != viewport;
         viewport_changed
     };
     // Keep the rendered document alive for layout/input, but don't borrow it
@@ -868,6 +939,11 @@ fn run_document(
         state.app.should_quit()
             || state.app.document_id() != document_id
             || state.app.display_epoch() != epoch
+    };
+    let presentation_changed = |state: &Session| match (&owned, state.vcs_diff.frame()) {
+        (Some(old), Some(new)) => !Rc::ptr_eq(old, new),
+        (None, None) => false,
+        _ => true,
     };
     let result = (|| loop {
         if terminal_input.exit_requested() {
@@ -885,7 +961,8 @@ fn run_document(
             let area = frame.area();
             drawn_size = area.as_size();
             let mut session = session.borrow_mut();
-            let md = markdown.then(|| {
+            retired.extend(session.vcs_diff.retired_images());
+            let md = (markdown && owned.is_none()).then(|| {
                 prepared.get_or_init(|| {
                     let cells = if session.mermaid_received.is_some() {
                         observe_terminal_size(terminal_input, previous_size, drawn_size);
@@ -893,10 +970,16 @@ fn run_document(
                     } else {
                         CellSizeStatus::Ready
                     };
-                    session.prepare_markdown_frame(drawn_size, mode, cells)
+                    session.prepare_markdown_frame(
+                        Size::new(work_width(drawn_size.width), drawn_size.height),
+                        mode,
+                        cells,
+                    )
                 })
             });
-            if width != area.width || image_mode != mode || (markdown_layout.is_none() && markdown)
+            if width != area.width
+                || image_mode != mode
+                || (markdown_layout.is_none() && md.is_some())
             {
                 width = area.width;
                 image_mode = mode;
@@ -904,18 +987,33 @@ fn run_document(
                     retired.extend(layout.transmitted_ids());
                 }
                 markdown_layout =
-                    md.map(|md| Layout::with_images(&md.document, width, &md.images, mode));
+                    md.map(|md| Layout::with_shared_images(&md.document, width, &md.images, mode));
             }
             session.sync_pdf_layout(drawn_size, mode, &mut pdf_layout, retired);
-            let layout = markdown_layout
+            let layout = owned
                 .as_ref()
+                .map(|owned| &owned.layout)
+                .or(markdown_layout.as_ref())
                 .or_else(|| {
                     session.pdf_geometry.ok()?;
                     pdf_layout.as_deref()
                 })
                 .unwrap_or(&blank);
-            session.show_display_notice(md.map(Rc::as_ref));
-            session.draw(frame, layout, runtime);
+            let image_fit = owned.as_ref().is_none_or(|owned| {
+                observe_terminal_size(terminal_input, previous_size, drawn_size);
+                Some(owned.geometry) == markdown_geometry(terminal_input, area.width)
+            });
+            if owned.is_some() {
+                let display = session
+                    .prepared
+                    .as_ref()
+                    .map(|(_, display)| display.clone());
+                session.show_display_notice(display.as_deref());
+                session.draw_with_images(frame, layout, runtime, image_fit);
+            } else {
+                session.show_display_notice(md.map(Rc::as_ref));
+                session.draw(frame, layout, runtime);
+            }
             let body = ui::body_area(area, session.app.mode());
             more_tiles = !session.app.help_open()
                 && session.floats.active().is_none()
@@ -930,20 +1028,40 @@ fn run_document(
                     runtime.overlay().map(|overlay| overlay.area(body)),
                 );
         })?;
-        // The frame may autoresize after the size read at the top of the loop.
+        if terminal_input.exit_requested() {
+            return Ok(());
+        }
+        // The frame can autoresize after the size read at the top of the loop.
         observe_terminal_size(terminal_input, previous_size, drawn_size);
+        let awaiting_completion = session.borrow().vcs_diff.awaiting_frame();
+        if awaiting_completion
+            && !frame_stale(screen, terminal_input, previous_size, drawn_size, mode)?
+            && owned.as_ref().is_none_or(|owned| {
+                Some(owned.geometry) == markdown_geometry(terminal_input, drawn_size.width)
+            })
+            && deliver_vcs_diff(session, runtime)
+        {
+            // Lua can change the current document, comparison, or position.
+            let state = session.borrow();
+            if departed(&state) || presentation_changed(&state) {
+                return Ok(());
+            }
+            continue;
+        }
         if mermaid_stale(terminal_input, drawn_size.width)
             || (viewport.is_some() && session.borrow().mermaid_target.is_none())
         {
             return Ok(());
         }
-        let layout = markdown_layout
+        let layout = owned
             .as_ref()
+            .map(|owned| &owned.layout)
+            .or(markdown_layout.as_ref())
             .or(pdf_layout
                 .as_deref()
                 .filter(|_| session.borrow().pdf_geometry.is_ok()))
             .unwrap_or(&blank);
-        let search_text = prepared.get().map_or("", |md| md.document.search_text());
+        let search_text = layout.body_search_text();
         loop {
             if terminal_input.exit_requested() {
                 return Ok(());
@@ -986,7 +1104,11 @@ fn run_document(
             let process_redraw = runtime.poll_processes();
             let now = Instant::now();
             let net_redraw = poll_net(session, runtime, now, before);
-            if departed(&session.borrow()) {
+            let frame_outdated = {
+                let state = session.borrow();
+                departed(&state) || presentation_changed(&state)
+            };
+            if frame_outdated {
                 return Ok(());
             }
             // A resize can occur during dispatch (including a Lua callback). Check
@@ -1009,11 +1131,48 @@ fn run_document(
                 };
                 poll_pdf_with_cell_size(session, runtime, cell_size)
             };
-            let reload_redraw = reload.poll(&mut session.borrow_mut(), now, keys.busy(now));
-            if departed(&session.borrow()) {
+            let mut resized_after_watch = resized;
+            let (reload_redraw, installed) = poll_markdown_handoff(
+                &mut session.borrow_mut(),
+                reload,
+                now,
+                keys.busy(now),
+                |state| {
+                    if !resized && (owned.is_some() || state.vcs_diff.accepting_saved_right()) {
+                        // A read may span a resize. Validate again after
+                        // reading and before committing the prepared frame.
+                        resized_after_watch = frame_stale(
+                            screen,
+                            terminal_input,
+                            previous_size,
+                            drawn_size,
+                            image_mode,
+                        )?;
+                        if !resized_after_watch {
+                            return Ok(markdown_geometry(terminal_input, previous_size.width));
+                        }
+                    }
+                    Ok(None)
+                },
+            )?;
+            if departed(&session.borrow()) || (installed && presentation_changed(&session.borrow()))
+            {
+                // The next frame uses the matching prepared right and navigation.
                 return Ok(());
             }
-            if !resized && viewport.is_some() {
+            if installed && deliver_vcs_diff(session, runtime) {
+                // A failed opening may leave the frame entirely unchanged.
+                // Deliver from that already drawn frame without reflowing it.
+                let state = session.borrow();
+                if departed(&state) || presentation_changed(&state) {
+                    return Ok(());
+                }
+                break;
+            }
+            if !resized_after_watch
+                && viewport.is_some()
+                && session.borrow().mermaid_received.is_none()
+            {
                 updates = session.borrow_mut().mermaid_jobs.poll();
                 if updates.is_some() {
                     return Ok(());
@@ -1024,8 +1183,9 @@ fn run_document(
                 || net_redraw
                 || process_redraw
                 || pdf_redraw
-                || resized
+                || resized_after_watch
                 || more_tiles
+                || session.borrow().app.comparison_move_pending()
             {
                 break;
             }
@@ -1056,15 +1216,83 @@ fn run_document(
         result
     };
     let mut state = session.borrow_mut();
-    if terminal_input.exit_requested() || result.is_err() || departed(&state) {
+    let stopped = terminal_input.exit_requested() || result.is_err() || state.app.should_quit();
+    if stopped || departed(&state) {
         state.pdf.depart(document_id);
-        state.clear_markdown();
+        // Same-activation replacement already retired the old display. Do
+        // not clear the document and resources prepared for the next frame.
+        if stopped || state.app.display_epoch() != epoch {
+            if state.app.display_epoch() == epoch || stopped {
+                state.clear_markdown();
+            }
+            let current_epoch = state.app.display_epoch();
+            state.vcs_diff.depart(current_epoch);
+        }
     } else if viewport_changed {
         state.sync_mermaid_viewport(None);
     } else if let Some(updates) = updates {
         state.receive_mermaid(updates);
     }
-    result
+    if stopped {
+        state.vcs_diff.retire();
+        let retired = state.vcs_diff.retired_images();
+        result.and(terminal::check(
+            terminal::delete_images(retired),
+            "delete_images",
+            Some(image_mode),
+            "exit",
+        ))
+    } else {
+        result
+    }
+}
+
+fn markdown_geometry(input: &mut terminal::Input, width: u16) -> Option<vcs_diff::Geometry> {
+    if width == 0 {
+        return None;
+    }
+    let mode = input.image_mode();
+    // While a newer Kitty cell size is outstanding, retain the old layout.
+    // If confirmation times out, use the terminal's existing cached geometry.
+    (mode == ImageMode::Text || input.confirmed_cell_size() != CellSizeStatus::Pending)
+        .then_some(vcs_diff::Geometry { width, mode })
+}
+
+fn poll_markdown_handoff(
+    state: &mut Session,
+    reload: &mut watch::Reload,
+    now: Instant,
+    input_busy: bool,
+    geometry: impl FnOnce(&Session) -> io::Result<Option<vcs_diff::Geometry>>,
+) -> io::Result<(bool, bool)> {
+    let redraw = reload.poll(state, now, input_busy);
+    // A modal body will not consume a watch signal yet. Its last accepted
+    // text can still finish opening without changing that mode or its input.
+    let reading =
+        reload.waiting_for_read() && state.app.mode() == Mode::Normal && !state.app.help_open();
+    let installed = geometry(state)?
+        .is_some_and(|geometry| state.advance_vcs_diff(geometry, !input_busy && !reading));
+    Ok((redraw, installed))
+}
+
+#[cfg(test)]
+fn markdown_frame_layout<'a>(
+    prepared: &'a mermaid::PreparedDisplay,
+    comparison: Option<&'a DiffSnapshot>,
+    width: u16,
+    mode: ImageMode,
+) -> Layout<'a> {
+    if let Some(comparison) = comparison {
+        Layout::with_shared_comparison(
+            comparison,
+            &prepared.document,
+            width,
+            &prepared.images,
+            mode,
+        )
+    } else {
+        Layout::with_shared_images(&prepared.document, width, &prepared.images, mode)
+    }
 }
 
 fn confirmed_mermaid_viewport(
@@ -1160,6 +1388,20 @@ fn poll_net(session: &RefCell<Session>, runtime: &Runtime, now: Instant, before:
     })
 }
 
+fn deliver_vcs_diff(session: &RefCell<Session>, runtime: &Runtime) -> bool {
+    let completion = {
+        let mut state = session.borrow_mut();
+        let epoch = state.app.display_epoch();
+        state.vcs_diff.after_frame(epoch)
+    };
+    if let Some((callback, result)) = completion {
+        runtime.complete_vcs_diff(callback, result);
+        true
+    } else {
+        false
+    }
+}
+
 impl InputQueue {
     fn pop_replayed(&mut self) -> Option<KeyEvent> {
         self.replay.pop_front()
@@ -1232,6 +1474,23 @@ impl InputQueue {
             self.replay.push_front(key);
         }
         match dispatch.action {
+            InputAction::Builtin(Action::Submit) => {
+                let (input, kind) = {
+                    let mut state = session.borrow_mut();
+                    if state.app.mode() != Mode::Command || state.app.help_open() {
+                        state.apply(Action::Submit, rows, search_text);
+                        return true;
+                    }
+                    (state.app.submit_command(), state.document_kind())
+                };
+                if let Some(input) = input {
+                    match runtime.run_command(input.trim(), kind) {
+                        Ok(true) => {}
+                        Ok(false) => session.borrow_mut().app.unknown_command(),
+                        Err(error) => recover_lua_error(session, runtime, &error),
+                    }
+                }
+            }
             InputAction::Builtin(action) => {
                 session.borrow_mut().apply(action, rows, search_text);
             }
@@ -1287,7 +1546,9 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    mod lua_commands;
     mod process_fixture;
+    mod vcs_diff;
     mod visual_copy;
 
     struct Scratch(PathBuf);

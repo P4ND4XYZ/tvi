@@ -19,9 +19,7 @@ use crate::{
     logging::{self, Level},
 };
 
-use super::{
-    ReadDocumentError, Session, document_from_markdown, log_document_failure, require_regular_file,
-};
+use super::{ReadDocumentError, Session, log_document_failure, require_regular_file};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -141,11 +139,11 @@ impl Reload {
             *self = Self::default();
             return false;
         }
-        let id = session.app.document_id();
-        if self.current != Some(id) {
+        let epoch = session.app.display_epoch();
+        if self.current != Some(epoch) {
             // Each activation owns its own callback signals, even in the same directory.
             *self = Self {
-                current: Some(id),
+                current: Some(epoch),
                 ..Self::default()
             };
             // Check after registering, to cover saves while away or during the switch.
@@ -170,7 +168,7 @@ impl Reload {
         if input_busy
             || session.app.mode() != Mode::Normal
             || session.app.help_open()
-            || session.floats.active().is_some()
+            || (session.floats.active().is_some() && !session.vcs_diff.accepting_saved_right())
         {
             return false;
         }
@@ -233,6 +231,16 @@ impl Reload {
         }
     }
 
+    pub(super) fn waiting_for_read(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_change_for_test(&mut self, epoch: u64, now: Instant) {
+        self.current = Some(epoch);
+        self.pending = Some((now, 0));
+    }
+
     fn read(&mut self, session: &mut Session) -> Result<bool, ReloadError> {
         let path = session.app.document_path();
         require_regular_file(path).map_err(ReloadError::Metadata)?;
@@ -240,16 +248,7 @@ impl Reload {
             .map_err(|error| ReloadError::Contents(ReadDocumentError::Read(error)))?;
         let markdown = String::from_utf8(bytes)
             .map_err(|error| ReloadError::Contents(ReadDocumentError::Decode(error)))?;
-        if markdown == session.app.document().markdown().unwrap().text() {
-            return Ok(false);
-        }
-        let replacement = document_from_markdown(path, markdown);
-        session.clear_markdown();
-        session.app.replace_document(replacement);
-        let id = session.app.document_id();
-        session.reload_positions = Some(id);
-        self.current = Some(id);
-        Ok(true)
+        Ok(session.accept_watched_markdown(markdown))
     }
 }
 

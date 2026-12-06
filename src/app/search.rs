@@ -99,7 +99,7 @@ pub(super) enum MatchKind {
 
 #[derive(Default)]
 pub(super) struct Search {
-    query: String,
+    query: Arc<str>,
     direction: Option<Direction>,
     kind: MatchKind,
     matches: Vec<TextHit>,
@@ -108,21 +108,81 @@ pub(super) struct Search {
     pub highlights: bool,
 }
 
+pub(crate) struct SearchQuery {
+    text: Arc<str>,
+    kind: MatchKind,
+}
+
+pub(crate) struct PreparedSearch {
+    query: SearchQuery,
+    matches: Vec<TextHit>,
+}
+
+impl SearchQuery {
+    pub(crate) fn prepare(self, rows: &impl super::ViewRows) -> PreparedSearch {
+        let matches = if self.text.is_empty() {
+            Vec::new()
+        } else {
+            find(&self.text, self.kind, rows.body_search_text(), rows)
+        };
+        PreparedSearch {
+            query: self,
+            matches,
+        }
+    }
+}
+
+fn literal_matches(query: &str, text: &str) -> Vec<TextHit> {
+    text.match_indices(query)
+        .map(|(s, q)| TextHit::plain(s..s + q.len()))
+        .collect()
+}
+
+fn find(query: &str, kind: MatchKind, text: &str, rows: &impl super::ViewRows) -> Vec<TextHit> {
+    match kind {
+        MatchKind::Literal => literal_matches(query, text),
+        MatchKind::Word => rows.cursor_grid().map_or_else(Vec::new, |grid| {
+            grid.word_matches(rows.body_search_text(), query)
+        }),
+        MatchKind::Selection => rows.selection_matches(query),
+    }
+}
+
 impl Search {
-    fn literal_matches(&self, text: &str) -> Vec<TextHit> {
-        text.match_indices(&self.query)
-            .map(|(s, q)| TextHit::plain(s..s + q.len()))
-            .collect()
+    fn find(&self, text: &str, rows: &impl super::ViewRows) -> Vec<TextHit> {
+        find(&self.query, self.kind, text, rows)
     }
 
-    fn find(&self, text: &str, rows: &impl super::ViewRows) -> Vec<TextHit> {
-        match self.kind {
-            MatchKind::Literal => self.literal_matches(text),
-            MatchKind::Word => rows.cursor_grid().map_or_else(Vec::new, |grid| {
-                grid.word_matches(rows.body_search_text(), &self.query)
-            }),
-            MatchKind::Selection => rows.selection_matches(&self.query),
+    pub(super) fn snapshot(&self) -> SearchQuery {
+        SearchQuery {
+            text: self.query.clone(),
+            kind: self.kind,
         }
+    }
+
+    pub(super) fn matches_prepared(&self, prepared: &PreparedSearch) -> bool {
+        self.kind == prepared.query.kind && Arc::ptr_eq(&self.query, &prepared.query.text)
+    }
+
+    pub(super) fn apply_prepared(
+        &mut self,
+        prepared: PreparedSearch,
+        anchor: usize,
+        remap: impl FnOnce(usize) -> usize,
+    ) {
+        debug_assert!(self.matches_prepared(&prepared));
+        if self.query.is_empty() {
+            return;
+        }
+        // Keep the selection as it exists at publication, not as it existed
+        // when the worker started; n/N during preparation remains effective.
+        let target = self
+            .pending_target
+            .take()
+            .or_else(|| self.current().map(|hit| hit.anchor))
+            .map_or(anchor, remap);
+        self.matches = prepared.matches;
+        self.select_nearest(target);
     }
 
     pub(super) fn submit_body(
@@ -133,7 +193,7 @@ impl Search {
         direction: Direction,
         rows: &impl super::ViewRows,
     ) -> Option<usize> {
-        self.query = query;
+        self.query = query.into();
         self.kind = kind;
         self.direction = Some(direction);
         self.pending_target = None;
@@ -169,7 +229,7 @@ impl Search {
         rows: &impl super::ViewRows,
     ) {
         if !input.is_empty() {
-            self.query = input;
+            self.query = input.into();
             self.kind = MatchKind::Literal;
         }
         if self.query.is_empty() {
@@ -206,7 +266,7 @@ impl Search {
             .or_else(|| self.current().map(|hit| hit.anchor))
             .map_or(anchor, remap);
         if self.kind == MatchKind::Literal {
-            self.matches = self.literal_matches(text);
+            self.matches = literal_matches(&self.query, text);
             self.select_nearest(target);
         } else {
             // Reload/diagram updates precede layout; do not use stale cell offsets.

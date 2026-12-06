@@ -25,14 +25,26 @@ fn run_with_path(
     search_path: Option<&OsStr>,
 ) -> Result<Output, RunError> {
     let mut command = command(program, args, cwd, search_path)?;
-    command.stdin(Stdio::null()).stderr(Stdio::null());
+    configure_capture(&mut command);
+    command.stderr(Stdio::null());
+    command.output().map_err(spawn_error)
+}
+
+/// Prepare a direct child with the same executable search and console handling as `run`.
+pub(crate) fn capture_command(program: &str, cwd: &Path) -> Result<Command, RunError> {
+    let mut command = command(program, &[], Some(cwd), env::var_os("PATH").as_deref())?;
+    configure_capture(&mut command);
+    Ok(command)
+}
+
+fn configure_capture(command: &mut Command) {
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    command.output().map_err(spawn_error)
 }
 
 fn command(

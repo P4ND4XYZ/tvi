@@ -1,3 +1,4 @@
+mod diff;
 pub mod float;
 mod images;
 pub mod input;
@@ -23,6 +24,10 @@ use crate::{
 };
 use layout::Layout;
 
+pub(crate) fn comparison_work_width(width: u16) -> u16 {
+    layout::diff::columns(width).2
+}
+
 #[cfg(test)]
 use crate::markdown::{MarkdownRenderer, RenderedMarkdown};
 
@@ -43,6 +48,7 @@ pub fn body_area(area: Rect, mode: Mode) -> Rect {
     }
 }
 
+#[cfg(test)]
 pub fn draw(
     frame: &mut Frame<'_>,
     app: &App,
@@ -50,6 +56,18 @@ pub fn draw(
     float_active: bool,
     overlay_area: Option<Rect>,
     scheme: &Colorscheme,
+) {
+    draw_with_images(frame, app, layout, float_active, overlay_area, scheme, true);
+}
+
+pub(crate) fn draw_with_images(
+    frame: &mut Frame<'_>,
+    app: &App,
+    layout: &Layout<'_>,
+    float_active: bool,
+    overlay_area: Option<Rect>,
+    scheme: &Colorscheme,
+    images_match: bool,
 ) {
     let area = frame.area();
     if area.is_empty() {
@@ -64,28 +82,41 @@ pub fn draw(
             body,
         );
     } else if !body.is_empty() {
-        let lines = text
-            .lines
-            .iter()
-            .skip(app.top_row())
-            .take(usize::from(body.height))
-            .cloned()
-            .map(|mut line| {
-                apply_colorscheme(&mut line, scheme);
-                line
-            });
-        frame.render_widget(
-            Paragraph::new(lines.collect::<Text<'_>>()).style(normal.patch(text.style)),
-            body,
-        );
-        highlight(frame, app, body, layout, scheme);
-        highlight_visual(frame, app, body, layout);
-        if !float_active {
+        if let Some(comparison) = &layout.comparison {
+            diff::draw(
+                frame,
+                body,
+                layout,
+                comparison,
+                app.top_row(),
+                normal,
+                scheme,
+            );
+        } else {
+            let lines = text
+                .lines
+                .iter()
+                .skip(app.top_row())
+                .take(usize::from(body.height))
+                .cloned()
+                .map(|mut line| {
+                    apply_colorscheme(&mut line, scheme);
+                    line
+                });
+            frame.render_widget(
+                Paragraph::new(lines.collect::<Text<'_>>()).style(normal.patch(text.style)),
+                body,
+            );
+        }
+        let work = diff::work_area(body, layout);
+        highlight(frame, app, work, layout, scheme);
+        highlight_visual(frame, app, work, layout);
+        if images_match && !float_active {
             let center = app
                 .document()
                 .as_pdf()
                 .map_or(0.5, crate::app::PdfDocument::center_x);
-            layout.draw_images_at(frame, body, app.top_row(), center, overlay_area);
+            layout.draw_images_at(frame, work, app.top_row(), center, overlay_area);
         }
     }
     let status = Rect::new(area.x, body.bottom(), area.width, 1);
@@ -118,6 +149,7 @@ pub(crate) fn body_cursor(
     layout: &Layout<'_>,
     float_active: bool,
 ) -> Option<Position> {
+    let body = diff::work_area(body, layout);
     if body.is_empty()
         || app.document().markdown().is_none()
         || float_active

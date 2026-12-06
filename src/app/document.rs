@@ -1,15 +1,21 @@
 use std::{
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 mod markdown;
 mod pdf;
 
-use crate::{markdown::MarkdownResources, pdf::Page};
+use crate::{
+    markdown::{DiagramState, MarkdownResources},
+    pdf::Page,
+};
 
 pub(crate) use self::{markdown::Markdown, pdf::PdfDocument};
-use super::{App, Direction, Motion, PdfSearch, ViewRows, Viewport};
+use super::{App, Direction, Motion, PdfSearch, PreparedSearch, SearchQuery, ViewRows, Viewport};
 use std::ops::Range;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -37,9 +43,19 @@ pub struct DocumentLink {
 }
 
 impl Document {
+    #[cfg(test)]
     pub fn new(
         name: String,
         markdown: String,
+        path: PathBuf,
+        links: Vec<(String, String)>,
+    ) -> Self {
+        Self::with_markdown_text(name, Arc::new(markdown), path, links)
+    }
+
+    pub(crate) fn with_markdown_text(
+        name: String,
+        markdown: Arc<String>,
         path: PathBuf,
         links: Vec<(String, String)>,
     ) -> Self {
@@ -120,11 +136,27 @@ impl Document {
     pub(crate) fn markdown_display_input(
         app: &mut App,
     ) -> Option<(&Path, &str, &mut MarkdownResources)> {
-        let Content::Markdown(markdown) = &mut app.document.content else {
+        app.document.display_input()
+    }
+
+    pub(crate) fn display_input(&mut self) -> Option<(&Path, &str, &mut MarkdownResources)> {
+        let Content::Markdown(markdown) = &mut self.content else {
             return None;
         };
         let (text, resources) = markdown.display_input();
-        Some((&app.document.path, text, resources))
+        Some((&self.path, text, resources))
+    }
+
+    pub(crate) fn diagram_state(&self) -> DiagramState {
+        self.markdown()
+            .expect("Markdown diagram state")
+            .diagram_state()
+    }
+
+    pub(crate) fn install_diagram_state(app: &mut App, state: DiagramState) {
+        if let Some((_, _, resources)) = Self::markdown_display_input(app) {
+            resources.set_diagram_state(state);
+        }
     }
 
     pub(crate) fn departing_markdown_resources(
@@ -163,6 +195,58 @@ impl Document {
     pub(crate) fn refresh_reloaded_positions(app: &mut App, text: &str) {
         if let Some(markdown) = app.document.markdown_mut() {
             markdown.refresh_reloaded_positions(&mut app.viewport.anchor.byte, text);
+        }
+    }
+
+    pub(crate) fn search_query_for_frame(app: &App) -> SearchQuery {
+        app.document
+            .markdown()
+            .expect("Markdown frame")
+            .search()
+            .snapshot()
+    }
+
+    pub(crate) fn search_matches_frame(app: &App, prepared: &PreparedSearch) -> bool {
+        app.document
+            .markdown()
+            .is_some_and(|markdown| markdown.search().matches_prepared(prepared))
+    }
+
+    pub(crate) fn install_prepared_expansion(
+        app: &mut App,
+        search: PreparedSearch,
+        expansions: &[Range<usize>],
+        limit: usize,
+    ) {
+        Self::install_prepared_positions(app, search, |offset| {
+            Markdown::expanded_offset(offset, expansions).min(limit)
+        });
+    }
+
+    pub(crate) fn install_prepared_collapse(
+        app: &mut App,
+        search: PreparedSearch,
+        removed: &[Range<usize>],
+    ) {
+        Self::install_prepared_positions(app, search, |offset| {
+            Markdown::collapsed_offset(offset, removed)
+        });
+    }
+
+    fn install_prepared_positions(
+        app: &mut App,
+        search: PreparedSearch,
+        remap: impl Fn(usize) -> usize,
+    ) {
+        app.viewport.anchor.byte = remap(app.viewport.anchor.byte);
+        if let Some(target) = &mut app.viewport.line_target {
+            target.byte = remap(target.byte);
+        }
+        app.remap_saved_comparison_position(&remap);
+        if let Some(markdown) = app.document.markdown_mut() {
+            markdown
+                .search_mut()
+                .apply_prepared(search, app.viewport.anchor.byte, remap);
         }
     }
 

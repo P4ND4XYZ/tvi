@@ -76,6 +76,22 @@ impl Host for TestHost {
         Ok(())
     }
 
+    fn open_vcs_diff(
+        &self,
+        _view: u64,
+        _callback: Result<Option<VcsDiffCallback>, String>,
+    ) -> Result<bool, String> {
+        Err("no comparison backend".into())
+    }
+
+    fn close_vcs_diff(&self, view: u64) -> Result<(), String> {
+        self.document(view).map(|_| ())
+    }
+
+    fn step_vcs_diff(&self, view: u64, _reverse: bool) -> Result<bool, String> {
+        self.document(view).map(|_| false)
+    }
+
     fn pdf_zoom(&self, _view: u64) -> Result<f64, String> {
         Ok(1.0)
     }
@@ -101,6 +117,56 @@ impl Host for TestHost {
     fn close_float(&self, view: u64, float: u64) -> Result<(), String> {
         self.floats.borrow_mut().close(view, float)
     }
+}
+
+#[test]
+fn command_add_reserves_builtins_and_uses_case_sensitive_names() -> mlua::Result<()> {
+    let runtime = Runtime::new(Rc::new(TestHost::default()));
+    runtime.install_api()?;
+    runtime
+        .lua
+        .load(
+            r##"
+        local add = tvi.command.add
+        local callback = function() error("called during registration") end
+        for _, name in ipairs({"q", "quit", "help", "noh", "nohlsearch"}) do
+            assert(not pcall(add, name, callback), name)
+        end
+        assert(select("#", add("Help", callback)) == 0)
+        assert(not pcall(add, "Help", callback))
+        assert(select("#", add("HELP", callback, {})) == 0)
+    "##,
+        )
+        .exec()
+}
+
+#[test]
+fn command_add_rejects_invalid_arguments_without_registering() -> mlua::Result<()> {
+    let runtime = Runtime::new(Rc::new(TestHost::default()));
+    runtime.install_api()?;
+    runtime
+        .lua
+        .load(
+            r##"
+        local add = tvi.command.add
+        local callback = function() end
+        assert(not pcall(add))
+        for _, name in ipairs({123, "", ":bad", "bad:name", " bad", "bad ", "two words",
+                "two\twords", "two\u{3000}words", "bad\0name", string.char(255)}) do
+            assert(not pcall(add, name, callback), name)
+        end
+        assert(not pcall(add, "Test"))
+        assert(not pcall(add, "Test", {}))
+        assert(not pcall(add, "Test", callback, false))
+        assert(not pcall(add, "Test", callback, {}, nil))
+        for _, types in ipairs({"md", {"markdown"}, {".pdf"}, {"normal"}, {42},
+                {kind = "md"}, {[0] = "pdf"}, {[1] = "md", [3] = "pdf"}}) do
+            assert(not pcall(add, "Test", callback, {document_types = types}))
+        end
+        assert(select("#", add("Test", callback, {document_types = {"md", "pdf"}})) == 0)
+    "##,
+        )
+        .exec()
 }
 
 #[test]
@@ -285,6 +351,8 @@ fn view_returns_only_the_displayed_formats_document_methods() -> mlua::Result<()
         assert(type(pdf) == "userdata" and pdf:type() == "pdf")
         assert(pdf:path() and pdf:project_root())
         assert(pdf.links == nil and pdf.resolve_link == nil and pdf.scroll_to_line == nil)
+        assert(pdf.open_vcs_diff == nil and pdf.close_vcs_diff == nil)
+        assert(pdf.next_diff == nil and pdf.prev_diff == nil)
     "##,
         )
         .exec()?;

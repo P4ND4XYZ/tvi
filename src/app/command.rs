@@ -14,6 +14,10 @@ pub(super) fn parse(input: &str) -> Option<Command> {
     }
 }
 
+pub(crate) fn is_builtin_command(name: &str) -> bool {
+    parse(name).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

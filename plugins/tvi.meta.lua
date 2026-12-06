@@ -19,6 +19,14 @@
 ---@class Tvi.KeymapApi
 ---@field set fun(mode: Tvi.KeymapNonVisualMode, keys: string, callback: fun(), opts?: Tvi.KeymapOptions) | fun(mode: "visual", keys: string, callback: fun(path: string, range: Tvi.VisualRange), opts?: Tvi.KeymapOptions) モード別にキーを登録します。VISUALではUTF-8絶対パスと元ファイル順の選択範囲を渡します。
 
+---@alias Tvi.DocumentType "md" | "pdf"
+
+---@class Tvi.CommandOptions
+---@field document_types? Tvi.DocumentType[] 実行時の文書の表示形式。省略時は全形式です。
+
+---@class Tvi.CommandApi
+---@field add fun(name: string, callback: fun(), opts?: Tvi.CommandOptions) 引数を取らないコマンドを登録します。名前の重複や不正な引数はLuaエラーです。
+
 ---@class Tvi.UiApi
 ---@field current_view fun(): Tvi.View 現在の本文ビューを取得します。
 ---@field notify fun(message: string) 状態欄の通知を更新します。
@@ -50,15 +58,26 @@
 ---@field target string リンク先の文字列。
 
 ---@class Tvi.Document: userdata
----@field type fun(self: Tvi.Document): "md"|"pdf" 表示形式を返します。
+---@field type fun(self: Tvi.Document): Tvi.DocumentType 表示形式を返します。
 ---@field path fun(self: Tvi.Document): string?, string? 文書のUTF-8絶対パス、または nil, err を返します。
 ---@field project_root fun(self: Tvi.Document, opts?: Tvi.ProjectRootOptions): string?, string? プロジェクトルートの絶対パス、または nil, err を返します。
+
+---@class Tvi.VcsDiffError
+---@field kind "base_path_missing"|"comparison_failed" 比較失敗の種類。
+---@field message string 比較失敗の理由。
+
+---@class Tvi.VcsDiffOptions
+---@field on_complete? fun(count: integer?, err: Tvi.VcsDiffError?) 最初の有効な結果を反映してから一度だけ呼び出します。
 
 ---@class Tvi.MarkdownDocument: Tvi.Document
 ---@field type fun(self: Tvi.MarkdownDocument): "md" 表示形式を返します。
 ---@field links fun(self: Tvi.MarkdownDocument): Tvi.Link[] 対象のリンクを出現順に返します。
 ---@field resolve_link fun(self: Tvi.MarkdownDocument, id: integer): string?, string? リンク先の絶対パス、または nil, err を返します。存在は確認しません。
 ---@field scroll_to_line fun(self: Tvi.MarkdownDocument, line: integer) 元ファイルの1始まりの行へスクロールし、選べる文字があればカーソルも移します。
+---@field open_vcs_diff fun(self: Tvi.MarkdownDocument, opts?: Tvi.VcsDiffOptions): boolean, string? 新規受付は true, nil、重複は false, nil、即時拒否は false, err。
+---@field close_vcs_diff fun(self: Tvi.MarkdownDocument) 差分表示を閉じるか、準備中の要求を取り消します。
+---@field next_diff fun(self: Tvi.MarkdownDocument): boolean 次の変更箇所を選んだ場合だけ true。
+---@field prev_diff fun(self: Tvi.MarkdownDocument): boolean 前の変更箇所を選んだ場合だけ true。
 
 ---@class Tvi.PdfDocument: Tvi.Document
 ---@field type fun(self: Tvi.PdfDocument): "pdf" 表示形式を返します。
@@ -188,6 +207,7 @@
 
 ---@class Tvi.Api
 ---@field keymap Tvi.KeymapApi
+---@field command Tvi.CommandApi
 ---@field ui Tvi.UiApi
 ---@field net Tvi.NetApi
 ---@field process Tvi.ProcessApi
