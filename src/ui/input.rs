@@ -113,10 +113,18 @@ const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
     (&[Chord::plain(Char('V'))], Action::StartVisualLine),
 ];
 
-// Optional in both body modes: an existing Lua mapping may override either key.
-const MARKDOWN_ROW_EDGE_BINDINGS: &[(&[Chord], Action)] = &[
+// Optional in both body modes: existing Lua mappings may override these keys.
+const MARKDOWN_MOTION_BINDINGS: &[(&[Chord], Action)] = &[
     (&[Chord::plain(Char('^'))], Action::Move(Motion::RowStart)),
     (&[Chord::plain(Char('$'))], Action::Move(Motion::RowEnd)),
+    (
+        &[Chord::plain(Char('w'))],
+        Action::Move(Motion::WordForward),
+    ),
+    (
+        &[Chord::plain(Char('b'))],
+        Action::Move(Motion::WordBackward),
+    ),
 ];
 
 const MARKDOWN_VISUAL_BINDINGS: &[(&[Chord], Action)] =
@@ -294,12 +302,12 @@ impl Keymap {
                 _ if markdown => (NORMAL_BINDINGS, MARKDOWN_BINDINGS),
                 _ => (NORMAL_BINDINGS, &[][..]),
             };
-            let row_edges = if markdown {
-                MARKDOWN_ROW_EDGE_BINDINGS
+            let markdown_motions = if markdown {
+                MARKDOWN_MOTION_BINDINGS
             } else {
                 &[]
             };
-            for &(sequence, action) in builtins.iter().chain(additions).chain(row_edges) {
+            for &(sequence, action) in builtins.iter().chain(additions).chain(markdown_motions) {
                 if keys.len() <= sequence.len()
                     && keys
                         .iter()
@@ -768,6 +776,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn word_motion_keys_are_scoped_to_markdown_body_modes() {
+        let keymap = Keymap::default();
+        for (ch, motion) in [('w', Motion::WordForward), ('b', Motion::WordBackward)] {
+            let key = KeyEvent::new(Char(ch), KeyModifiers::NONE);
+            for markdown in [true, false] {
+                for (mode, expected) in [
+                    (Mode::Normal, markdown.then_some(Action::Move(motion))),
+                    (Mode::Visual, markdown.then_some(Action::Move(motion))),
+                    (Mode::Command, Some(Action::Insert(ch))),
+                    (Mode::Search(Direction::Forward), Some(Action::Insert(ch))),
+                ] {
+                    assert_eq!(
+                        Input::default()
+                            .dispatch_body(key, mode, false, markdown, &keymap)
+                            .map(|dispatch| dispatch.action),
+                        expected.map(InputAction::Builtin),
+                        "{ch}, {mode:?}, markdown={markdown}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_motion_keys_follow_printable_chord_normalization() {
+        use KeyModifiers as Mods;
+
+        for mode in [Mode::Normal, Mode::Visual] {
+            for (ch, modifiers, expected) in [
+                ('W', Mods::SHIFT, None),
+                ('B', Mods::SHIFT, None),
+                ('w', Mods::SHIFT, Some(Motion::WordForward)),
+                ('b', Mods::SHIFT, Some(Motion::WordBackward)),
+                ('w', Mods::ALT, None),
+                ('b', Mods::ALT, None),
+                ('w', Mods::CONTROL, None),
+                (
+                    'b',
+                    Mods::CONTROL,
+                    (mode == Mode::Normal).then_some(Motion::PageUp),
+                ),
+            ] {
+                let key = KeyEvent::new(Char(ch), modifiers);
+                assert_eq!(
+                    Input::default().action(key, mode, false),
+                    expected.map(Action::Move),
+                    "{ch}, {modifiers:?}, {mode:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_motion_keys_defer_to_lua_exact_and_prefix_mappings() -> Result<(), String> {
+        for (mode, lua) in [
+            (Mode::Normal, InputAction::Lua as fn(u64) -> InputAction),
+            (Mode::Visual, InputAction::VisualLua),
+        ] {
+            for (ch, sequence, motion) in [
+                ('w', "wx", Motion::WordForward),
+                ('b', "bx", Motion::WordBackward),
+            ] {
+                let mut keymap = Keymap::default();
+                let mut input = Input::default();
+                let start = Instant::now();
+                let press = |input: &mut Input, keymap: &Keymap, ch| {
+                    let key = KeyEvent::new(Char(ch), KeyModifiers::NONE);
+                    input.dispatch_at(key, mode, false, keymap, start)
+                };
+
+                keymap.register(mode.into(), sequence, 1, None)?;
+                assert_eq!(press(&mut input, &keymap, ch), None);
+                assert_eq!(
+                    input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
+                    Some(InputAction::Builtin(Action::Move(motion))),
+                );
+                assert_eq!(press(&mut input, &keymap, ch), None);
+                assert_eq!(
+                    press(&mut input, &keymap, 'x').map(|d| d.action),
+                    Some(lua(1)),
+                );
+
+                keymap.register(mode.into(), &ch.to_string(), 2, None)?;
+                assert_eq!(press(&mut input, &keymap, ch), None);
+                assert_eq!(
+                    input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
+                    Some(lua(2)),
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -23,6 +23,7 @@ sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tui-markdown = { version = "0.3.13", features = ["highlight-code"] }
+unicode-script = "0.5"
 unicode-segmentation = "1.13"
 
 [target.'cfg(unix)'.dependencies]

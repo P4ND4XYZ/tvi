@@ -1,3 +1,5 @@
+mod word;
+
 use crate::markdown::SourceSpan;
 
 use super::{App, Mode, Motion, ViewRows};
@@ -16,8 +18,8 @@ pub(crate) struct CursorCell {
 #[derive(Clone, Copy)]
 struct CursorPoint {
     source: SourceSpan,
-    // Only row-edge motions specify an exact display cell. Other motions
-    // resolve the source span to its first cell, even for an expanded tab.
+    // Row-edge and word motions can target an exact display cell even
+    // when several cells map to one source span (e.g. an expanded tab).
     search_start: Option<usize>,
 }
 
@@ -36,13 +38,19 @@ impl CursorCell {
 pub struct CursorGrid {
     cells: Vec<CursorCell>,
     by_source: Vec<usize>,
+    words: word::WordStarts,
 }
 
 impl CursorGrid {
-    pub(crate) fn new(cells: Vec<CursorCell>) -> Self {
+    pub(crate) fn new(cells: Vec<CursorCell>, text: &str) -> Self {
         let mut by_source = (0..cells.len()).collect::<Vec<_>>();
         by_source.sort_unstable_by_key(|&i| (cells[i].source, i));
-        Self { cells, by_source }
+        let words = word::WordStarts::new(&cells, text);
+        Self {
+            cells,
+            by_source,
+            words,
+        }
     }
 
     fn index(&self, point: CursorPoint) -> Option<usize> {
@@ -91,6 +99,15 @@ impl CursorGrid {
     fn step(&self, index: usize, motion: Motion, column: &mut Option<usize>) -> Option<CursorCell> {
         let point = self.cells[index];
         match motion {
+            Motion::WordForward | Motion::WordBackward => {
+                let target = self.words.target(
+                    &self.cells,
+                    point.search_start,
+                    motion == Motion::WordForward,
+                )?;
+                *column = None;
+                Some(target)
+            }
             Motion::CharacterLeft | Motion::CharacterRight => {
                 *column = None;
                 if motion == Motion::CharacterLeft {
@@ -241,6 +258,7 @@ impl App {
             return false;
         }
         let row_edge = matches!(motion, Motion::RowStart | Motion::RowEnd);
+        let word = matches!(motion, Motion::WordForward | Motion::WordBackward);
         let source_vertical =
             self.visual_line() && matches!(motion, Motion::LineUp | Motion::LineDown);
         let next = if source_vertical {
@@ -257,7 +275,7 @@ impl App {
             } else {
                 grid.step(index, motion, &mut self.cursor.column)
             }
-        } else if row_edge {
+        } else if row_edge || word {
             None
         } else {
             let row = self.viewport.top;
@@ -275,7 +293,7 @@ impl App {
         if let Some(cell) = next {
             self.cursor.point = Some(CursorPoint {
                 source: cell.source,
-                search_start: row_edge.then_some(cell.search_start),
+                search_start: (row_edge || word).then_some(cell.search_start),
             });
             self.cursor.follow = true;
             self.reveal_cursor(cell.row, rows);
@@ -358,6 +376,139 @@ mod tests {
         let mut app = App::from_test_markdown("test.md".into(), source.into());
         app.reflow(layout, layout.len());
         app
+    }
+
+    #[test]
+    fn word_motions_visit_run_starts_in_both_directions() {
+        for runs in [
+            &["foo_bar2", "::", "baz"][..],
+            &["東京", "に", "行", "く"],
+            &["これは", "カタカナ", "です", "。"],
+            &["メール", "と", "本", "か\u{3099}な", "文"],
+        ] {
+            let source = runs.concat();
+            let document = TuiMarkdown.render(&source, 3);
+            let layout = Layout::new(&document);
+            let mut app = viewer(&source, &layout);
+            let mut start = 0;
+            let starts: Vec<_> = runs
+                .iter()
+                .map(|run| {
+                    let offset = start;
+                    start += run.len();
+                    offset
+                })
+                .collect();
+            for (&byte, motion) in starts
+                .iter()
+                .skip(1)
+                .map(|n| (n, Motion::WordForward))
+                .chain(
+                    starts
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .map(|n| (n, Motion::WordBackward)),
+                )
+            {
+                app.apply(Action::Move(motion), &layout, "");
+                assert_eq!(
+                    app.cursor_source().unwrap().start,
+                    byte,
+                    "{source}: {motion:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_motion_from_inside_whitespace_and_at_document_edges() {
+        let source = "`one   two`";
+        let document = TuiMarkdown.render(source, 30);
+        let layout = Layout::new(&document);
+        for (offset, motion, target) in [
+            (1, Motion::WordBackward, 1),
+            (2, Motion::WordForward, 7),
+            (2, Motion::WordBackward, 1),
+            (5, Motion::WordForward, 7),
+            (5, Motion::WordBackward, 1),
+            (7, Motion::WordBackward, 1),
+            (8, Motion::WordForward, 8),
+            (9, Motion::WordBackward, 7),
+        ] {
+            let mut app = viewer(source, &layout);
+            for _ in 1..offset {
+                app.apply(Action::Move(Motion::CharacterRight), &layout, "");
+            }
+            assert_eq!(app.cursor_source().unwrap().start, offset);
+            app.apply(Action::Move(motion), &layout, "");
+            assert_eq!(app.cursor_source().unwrap().start, target);
+        }
+    }
+
+    #[test]
+    fn word_motion_reveals_same_selection_regardless_of_markup_and_wrapping() {
+        use crate::ui::input::Input;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let source = "**hello** world";
+        for width in [3, 40] {
+            let document = TuiMarkdown.render(source, width);
+            let layout = Layout::new(&document);
+            let mut app = viewer(source, &layout);
+            app.reflow(&layout, 1);
+            let mut input = Input::default();
+            for (key, head, selection) in [('v', 2, "h"), ('w', 10, "hello w"), ('b', 2, "h")] {
+                let event = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+                let action = input.action(event, app.mode(), false).unwrap();
+                app.apply(action, &layout, "");
+                let cell = app.cursor_cell(layout.cursor_grid().unwrap()).unwrap();
+                assert_eq!(cell.source.start, head);
+                assert_eq!(app.viewport.top, cell.row);
+                assert_eq!(
+                    layout.visual_copy_text(app.visual_source().unwrap(), false, false),
+                    selection
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_motion_reads_wrapped_table_cells_in_logical_order() {
+        let source = "| abcdef ghi | xyz |\n| --- | --- |";
+        for width in [13, 40] {
+            let document = TuiMarkdown.render(source, width);
+            let layout = Layout::new(&document);
+            let mut app = viewer(source, &layout);
+            for (motion, glyph) in [
+                (Motion::WordForward, "g"),
+                (Motion::WordForward, "x"),
+                (Motion::WordBackward, "g"),
+                (Motion::WordBackward, "a"),
+            ] {
+                app.apply(Action::Move(motion), &layout, "");
+                let span = app.cursor_source().unwrap();
+                assert_eq!(&source[span.start..span.end], glyph);
+            }
+        }
+    }
+
+    #[test]
+    fn word_motion_extends_line_selection_only_across_source_lines() {
+        let source = "one two\n\nthree";
+        let document = TuiMarkdown.render(source, 3);
+        let layout = Layout::new(&document);
+        let mut app = viewer(source, &layout);
+        app.apply(Action::StartVisualLine, &layout, "");
+        for (motion, head, end) in [
+            (Motion::WordForward, 4, 8),
+            (Motion::WordForward, 9, source.len()),
+            (Motion::WordBackward, 4, 8),
+        ] {
+            app.apply(Action::Move(motion), &layout, "");
+            assert_eq!(app.cursor_source().unwrap().start, head);
+            assert_eq!(app.visual_source(), Some(SourceSpan { start: 0, end }));
+        }
     }
 
     #[test]
@@ -521,6 +672,8 @@ mod tests {
         let mut app = viewer(source, &layout);
         for action in [
             Action::StartVisualLine,
+            Action::Move(Motion::WordForward),
+            Action::Move(Motion::WordBackward),
             Action::Move(Motion::RowStart),
             Action::Move(Motion::RowEnd),
         ] {

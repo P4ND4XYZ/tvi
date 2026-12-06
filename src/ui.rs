@@ -269,6 +269,7 @@ fn highlight(
 
 const HELP: &str = "Help (Esc to close)\n\
     Markdown: h/j/k/l or arrows  Move cursor\n\
+    w/b  Next/previous word start\n\
     ^/$  First nonblank/last character of the displayed row\n\
     v/V  Select characters/source lines   y  Copy selection   Esc  Leave selection\n\
     PDF: j/↓ k/↑  Scroll line down/up\n\
@@ -723,6 +724,14 @@ mod tests {
         paint(&mut terminal, &mut app, &doc)?;
         assert_eq!(app.mode(), Mode::Normal);
         assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "H");
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        assert!((area.top()..area.bottom()).any(|y| {
+            let line: String = (area.left()..area.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.contains("w/b  Next/previous word start")
+        }));
         press(&mut input, &mut app, &doc, 42, [KeyCode::Esc]);
         paint(&mut terminal, &mut app, &doc)?;
         assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "b");

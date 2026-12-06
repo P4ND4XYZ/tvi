@@ -30,5 +30,5 @@ pub(super) fn build(layout: &Layout<'_>, document: &RenderedMarkdown) -> CursorG
             }
         }
     }
-    CursorGrid::new(cells)
+    CursorGrid::new(cells, document.search_text())
 }

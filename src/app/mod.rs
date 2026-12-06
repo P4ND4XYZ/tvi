@@ -30,6 +30,8 @@ pub enum Mode {
 pub enum Motion {
     CharacterLeft,
     CharacterRight,
+    WordForward,
+    WordBackward,
     RowStart,
     RowEnd,
     LineDown,
@@ -192,7 +194,12 @@ impl Viewport {
         }
         let half = (self.height / 2).max(1);
         let next = match motion {
-            Motion::CharacterLeft | Motion::CharacterRight | Motion::RowStart | Motion::RowEnd => {
+            Motion::CharacterLeft
+            | Motion::CharacterRight
+            | Motion::WordForward
+            | Motion::WordBackward
+            | Motion::RowStart
+            | Motion::RowEnd => {
                 return;
             }
             Motion::LineDown => self.top.saturating_add(1),
@@ -431,6 +438,8 @@ impl App {
                 Action::Move(
                     motion @ (Motion::CharacterLeft
                     | Motion::CharacterRight
+                    | Motion::WordForward
+                    | Motion::WordBackward
                     | Motion::RowStart
                     | Motion::RowEnd
                     | Motion::LineDown
