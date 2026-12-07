@@ -443,6 +443,78 @@ fn normal_delete_and_undo_are_per_source_grapheme() {
 }
 
 #[test]
+fn normal_line_deletes_use_original_lines_and_undo_in_both_views() {
+    let original = "**ABCDEFGHIJK**\r\n\r\nend";
+    for raw in [false, true] {
+        for (key, expected) in [('d', "\r\nend"), ('D', "**ABCDEFGH\r\n\r\nend")] {
+            let mut h = EditorHarness::new(original, 8, 5);
+            h.press([Right; 8]);
+            if raw {
+                h.toggle_view();
+            }
+            let before = Some(SourceSpan { start: 10, end: 11 });
+            assert_eq!(h.session.borrow().app.cursor_source(), before);
+            assert!(h.cursor().y > 0);
+            if key == 'd' {
+                h.send(Char('d'));
+                assert_eq!(h.source(), original, "the first d only starts a sequence");
+            }
+            h.send(Char(key));
+            assert_eq!(h.mode(), Mode::Normal);
+            assert_eq!(h.source(), expected, "raw={raw}, {key}");
+            assert!(h.session.borrow().app.markdown_dirty());
+            h.press([Char('u')]);
+            assert_eq!(h.source(), original);
+            assert_eq!(h.session.borrow().app.cursor_source(), before);
+            assert!(!h.session.borrow().app.markdown_dirty());
+            assert_eq!(h.session.borrow().app.showing_markdown_source(), raw);
+        }
+    }
+}
+
+#[test]
+fn normal_line_deletes_stop_at_source_line_boundaries_in_a_joined_paragraph() {
+    let original = "first\n**abc**\nlast";
+    for (key, expected) in [('d', "first\nlast"), ('D', "first\n**a\nlast")] {
+        let mut h = EditorHarness::new(original, 40, 4);
+        assert_eq!(h.row(0).trim_end(), "first abc last");
+        h.press([Right; 6]);
+        assert_eq!(
+            h.session.borrow().app.cursor_source(),
+            Some(SourceSpan { start: 9, end: 10 })
+        );
+        if key == 'd' {
+            h.send(Char('d'));
+        }
+        h.send(Char(key));
+        assert_eq!(h.source(), expected);
+    }
+}
+
+#[test]
+fn normal_line_deletes_require_a_safe_source_target() {
+    for original in ["", "---\n"] {
+        let mut h = EditorHarness::new(original, 40, 4);
+        assert!(h.session.borrow().app.cursor_source().is_none());
+        h.send(Char('d'));
+        h.press([Char('d'), Char('D')]);
+        assert_eq!(h.source(), original);
+        assert!(!h.session.borrow().app.markdown_dirty());
+    }
+
+    let original = r"\* tail";
+    let mut h = EditorHarness::new(original, 40, 4);
+    assert_eq!(h.row(0).trim_end(), "* tail");
+    h.press([Char('D')]);
+    assert_eq!(h.source(), original);
+    h.press([Char('u')]);
+    assert_eq!(
+        h.session.borrow().app.notice(),
+        Some("元に戻せる編集がありません")
+    );
+}
+
+#[test]
 fn append_uses_the_end_of_a_single_decoded_entity() {
     let mut h = EditorHarness::new("&amp; tail", 40, 4);
     h.press([Char('a'), Char('!'), Esc]);
@@ -674,10 +746,23 @@ fn watched_reload_does_not_overwrite_dirty_source_and_updates_the_clean_baseline
 
 #[test]
 fn comparison_is_read_only_while_opening_showing_and_closing() {
+    let assert_line_deletes_blocked = |h: &mut EditorHarness| {
+        h.send(Char('d'));
+        for key in ['d', 'D'] {
+            h.press([Char(key)]);
+            assert_eq!(
+                h.session.borrow().app.notice(),
+                Some("このビューは編集できません")
+            );
+            assert_eq!(h.source(), "before!");
+            assert!(!h.session.borrow().app.markdown_dirty());
+        }
+    };
     let mut h = EditorHarness::new("before", 48, 7);
     h.press([Char('A'), Char('!'), Esc]);
     h.session.borrow_mut().app.mark_markdown_saved();
     let geometry = h.begin_comparison();
+    assert_line_deletes_blocked(&mut h);
     h.type_chars("iaIAoOxu");
     for command in [":w", ":e!"] {
         h.type_chars(command);
@@ -691,6 +776,7 @@ fn comparison_is_read_only_while_opening_showing_and_closing() {
     assert_eq!(h.source(), "before!");
     assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
     h.draw();
+    assert_line_deletes_blocked(&mut h);
     h.type_chars(":e!");
     h.press([Enter]);
     assert_eq!(
@@ -706,6 +792,7 @@ fn comparison_is_read_only_while_opening_showing_and_closing() {
     assert_eq!(h.source(), "before!");
     h.press([Esc, Char('u')]);
     assert_eq!(h.source(), "before!");
+    assert_line_deletes_blocked(&mut h);
     h.type_chars(":w");
     h.press([Enter]);
     assert_eq!(

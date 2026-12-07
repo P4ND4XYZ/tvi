@@ -71,6 +71,7 @@ pub enum Action {
     StartInsert(edit::InsertKind),
     InsertMove(edit::CaretMotion),
     DeleteSource,
+    DeleteSourceLine(edit::LineDelete),
     UndoEdit,
     StartCommand,
     StartSearch(Direction),
@@ -82,6 +83,15 @@ pub enum Action {
     RepeatSearch { reverse: bool },
     JumpBack,
     Help,
+}
+
+impl Action {
+    pub(crate) fn is_source_edit(self) -> bool {
+        matches!(
+            self,
+            Self::StartInsert(_) | Self::DeleteSource | Self::DeleteSourceLine(_) | Self::UndoEdit
+        )
+    }
 }
 
 pub struct App {

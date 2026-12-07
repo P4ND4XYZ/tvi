@@ -75,6 +75,7 @@ struct DrawnCursor {
 #[derive(Default)]
 struct InputQueue {
     input: Input,
+    input_document: Option<(u64, u64)>,
     replay: VecDeque<KeyEvent>,
     resize_paste: Option<String>,
     undecided_key: Option<Instant>,
@@ -142,11 +143,7 @@ impl Session {
                 return;
             }
         }
-        if matches!(
-            action,
-            Action::StartInsert(_) | Action::DeleteSource | Action::UndoEdit
-        ) && self.vcs_diff.accepting_saved_right()
-        {
+        if action.is_source_edit() && self.vcs_diff.accepting_saved_right() {
             self.app.refuse_read_only_edit();
             return;
         }
@@ -1531,12 +1528,22 @@ impl InputQueue {
             return true;
         }
 
-        let dispatch = if let Some(key) = key {
+        let dispatch = {
             let app = &session.borrow().app;
-            self.input
-                .dispatch_body(key, app.mode(), app.help_open(), &runtime.keymap())
-        } else {
-            self.input.expire()
+            let document = (app.document_id(), app.display_epoch());
+            // A pending sequence (in particular dd) must target the same
+            // document version even if auto-reload kept the same mode.
+            if self.input_document != Some(document) {
+                self.input.reset();
+                self.undecided_key = None;
+                self.input_document = Some(document);
+            }
+            if let Some(key) = key {
+                self.input
+                    .dispatch_body(key, app.mode(), app.help_open(), &runtime.keymap())
+            } else {
+                self.input.expire()
+            }
         };
         let Some(dispatch) = dispatch else {
             if key.is_some_and(|key| key.kind == KeyEventKind::Press) {

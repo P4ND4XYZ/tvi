@@ -39,7 +39,7 @@ Luaでtviを設定し、キーの割り当て、コマンド、本文ビュー�
 
 キーマップの `mode` は `normal`・`visual`・`command`・`search` です。MarkdownのINSERTは登録対象外です。
 同じモードでは、本体の既定操作や利用者が登録済みの操作と同じキー列は登録できません。
-ただし、MarkdownのNORMALの `h`・`l`・`←`・`→`・`v`・`V`、VISUALの `y`、NORMAL・VISUALの `^`・`$`・[`w`・`b`・`W`・`B`](navigation.md#キーバインド)・[`*`・`#`](search.md#基本の流れ) は、同じモードのLuaキーマップを優先します。
+ただし、MarkdownのNORMALの `h`・`l`・`←`・`→`・`v`・`V`・[`dd`・`D`](editing.md#削除と取り消し)、VISUALの `y`、NORMAL・VISUALの `^`・`$`・[`w`・`b`・`W`・`B`](navigation.md#キーバインド)・[`*`・`#`](search.md#基本の流れ) は、同じモードのLuaキーマップを優先します。
 キー列が操作に一致しても、より長いキー列の先頭なら、次のキーを最大300ミリ秒待ちます。
 COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキーを変更せず、未使用のショートカットを登録できます。
 修飾キーや特殊キーは `<C-x>`（Ctrl-x）、`<F2>` のように書きます。`<` 自体を割り当てる場合は `<lt>` と書きます。

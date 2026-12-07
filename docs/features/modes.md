@@ -9,7 +9,7 @@
 
 | モード | 役割 |
 |---|---|
-| NORMAL | 文書の閲覧、[移動](navigation.md)、検索結果への移動 |
+| NORMAL | 文書の閲覧、[移動](navigation.md)、検索結果への移動、[原稿の削除と取り消し](editing.md#削除と取り消し) |
 | VISUAL | Markdown本文の文字選択・行選択。入力欄は表示しない |
 | INSERT | Markdownの原稿を表示して編集する。[編集キーと操作](editing.md#編集) |
 | COMMAND | `:`に続くコマンドの入力 |

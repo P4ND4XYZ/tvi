@@ -84,6 +84,32 @@ fn key(ch: char) -> Event {
     Event::Key(KeyEvent::new(Char(ch), KeyModifiers::NONE))
 }
 
+#[test]
+fn normal_line_deletion_changes_the_file_only_after_save() {
+    let original = "**abc**\r\n\r\nkeep";
+    let (_dir, path, mut h) = open(original);
+    h.press([Right, Char('D')]);
+    assert_eq!(h.source(), "**a\r\n\r\nkeep");
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    command(&mut h, "w");
+    assert_eq!(fs::read(&path).unwrap(), b"**a\r\n\r\nkeep");
+    assert!(!h.session.borrow().app.markdown_dirty());
+}
+
+#[test]
+fn pending_line_deletion_does_not_carry_over_to_reloaded_source() {
+    let (_dir, path, mut h) = open("old\n");
+    h.send(Char('d'));
+    fs::write(&path, "new\n").unwrap();
+    assert!(notify_change(&h, &mut watch::Reload::default()));
+    h.draw();
+    h.send(Char('d'));
+    assert_eq!(h.source(), "new\n");
+    assert!(!h.session.borrow().app.markdown_dirty());
+    h.press([Char('d')]);
+    assert_eq!(h.source(), "");
+}
+
 #[cfg(windows)]
 #[test]
 fn queued_vt_text_and_paste_stay_in_insert_instead_of_confirming_reload() {

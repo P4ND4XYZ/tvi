@@ -2,7 +2,10 @@ use std::ops::Range;
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use super::{Action, App, Mode, ViewRows, edit::InsertKind};
+use super::{
+    Action, App, Mode, ViewRows,
+    edit::{InsertKind, LineDelete},
+};
 
 const READ_ONLY: &str = "このビューは編集できません";
 const UNSAFE: &str = "編集位置を原稿に安全に対応付けられません";
@@ -74,10 +77,7 @@ impl App {
             }
             return true;
         }
-        if !matches!(
-            action,
-            Action::StartInsert(_) | Action::DeleteSource | Action::UndoEdit
-        ) {
+        if !action.is_source_edit() {
             return false;
         }
         if self.comparison.is_some() || self.document.markdown().is_none() {
@@ -87,6 +87,7 @@ impl App {
         match (self.mode, action) {
             (Mode::Normal, Action::StartInsert(kind)) => self.begin_source_insert(rows, kind),
             (Mode::Normal | Mode::Visual, Action::DeleteSource) => self.delete_source(rows),
+            (Mode::Normal, Action::DeleteSourceLine(kind)) => self.delete_source_line(rows, kind),
             (Mode::Normal, Action::UndoEdit) => {
                 if self.document.markdown_mut().unwrap().edit.undo() {
                     self.source_changed();
@@ -230,6 +231,25 @@ impl App {
         };
         if deleted {
             self.leave_visual();
+            self.source_changed();
+        } else {
+            self.set_notice(UNSAFE.into());
+        }
+    }
+
+    fn delete_source_line(&mut self, rows: &impl ViewRows, kind: LineDelete) {
+        let top = self.viewport.top;
+        // Don't snap an absent or hidden cursor to a nearby line for a deletion.
+        let target = rows
+            .cursor_grid()
+            .and_then(|grid| self.cursor_cell(grid))
+            .filter(|cell| (top..top + self.viewport.height).contains(&cell.row))
+            .filter(|cell| kind == LineDelete::Whole || cell.editable)
+            .map(|cell| cell.source.start..cell.source.end);
+        let deleted = target
+            .zip(self.document.markdown_mut())
+            .is_some_and(|(target, md)| md.edit.delete_line(target, kind));
+        if deleted {
             self.source_changed();
         } else {
             self.set_notice(UNSAFE.into());

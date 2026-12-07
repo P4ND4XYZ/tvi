@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::{
     Action, Direction, Mode, Motion,
-    edit::{CaretMotion, InsertKind},
+    edit::{CaretMotion, InsertKind, LineDelete},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +128,14 @@ const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
         Action::StartInsert(InsertKind::OpenAbove),
     ),
     (&[Chord::plain(Char('x'))], Action::DeleteSource),
+    (
+        &[Chord::plain(Char('d')), Chord::plain(Char('d'))],
+        Action::DeleteSourceLine(LineDelete::Whole),
+    ),
+    (
+        &[Chord::plain(Char('D'))],
+        Action::DeleteSourceLine(LineDelete::ToEnd),
+    ),
     (&[Chord::plain(Char('u'))], Action::UndoEdit),
     (
         &[Chord::plain(Char('h'))],
@@ -778,6 +786,82 @@ mod tests {
                 Some(Action::Move(motion)),
             );
         }
+    }
+
+    #[test]
+    fn normal_line_delete_sequences_need_distinct_presses_and_clear_on_mismatch() {
+        let mut input = Input::default();
+        let d = KeyEvent::new(Char('d'), KeyModifiers::NONE);
+        let j = KeyEvent::new(Char('j'), KeyModifiers::NONE);
+        let escape = KeyEvent::new(Esc, KeyModifiers::NONE);
+        let repeat = KeyEvent::new_with_kind(Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let release = KeyEvent::new_with_kind(Char('d'), KeyModifiers::NONE, KeyEventKind::Release);
+        for (key, expected) in [
+            (repeat, None),
+            (d, None),
+            (repeat, None),
+            (release, None),
+            (d, Some(Action::DeleteSourceLine(LineDelete::Whole))),
+            (d, None),
+            (escape, None),
+            (d, None),
+            (j, Some(Action::Move(Motion::LineDown))),
+            (d, None),
+            (d, Some(Action::DeleteSourceLine(LineDelete::Whole))),
+        ] {
+            assert_eq!(input.action(key, Mode::Normal, false), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn line_delete_keys_are_scoped_to_normal_mode() {
+        for mode in [
+            Mode::Normal,
+            Mode::Visual,
+            Mode::Insert,
+            Mode::Command,
+            Mode::Search(Direction::Forward),
+        ] {
+            let mut input = Input::default();
+            for (ch, normal) in [
+                ('d', None),
+                ('d', Some(Action::DeleteSourceLine(LineDelete::Whole))),
+                ('D', Some(Action::DeleteSourceLine(LineDelete::ToEnd))),
+            ] {
+                let modifiers = if ch == 'D' {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                };
+                let expected = match mode {
+                    Mode::Normal => normal,
+                    Mode::Visual => None,
+                    _ => Some(Action::Insert(ch)),
+                };
+                assert_eq!(
+                    input.action(KeyEvent::new(Char(ch), modifiers), mode, false),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normal_line_delete_keys_can_be_overridden_by_lua() -> Result<(), String> {
+        let mut keymap = Keymap::default();
+        keymap.register(KeymapMode::Normal, "dd", 1, None)?;
+        keymap.register(KeymapMode::Normal, "D", 2, None)?;
+        let mut input = Input::default();
+        for (ch, expected) in [('d', None), ('d', Some(1)), ('D', Some(2))] {
+            let key = KeyEvent::new(Char(ch), KeyModifiers::NONE);
+            assert_eq!(
+                input
+                    .dispatch(key, Mode::Normal, false, &keymap)
+                    .map(|d| d.action),
+                expected.map(InputAction::Lua)
+            );
+        }
+        Ok(())
     }
 
     #[test]

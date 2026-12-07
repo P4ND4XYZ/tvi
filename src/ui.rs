@@ -422,6 +422,7 @@ const HELP: &str = "Help (Esc to close)\n\
     i/a  Insert before/after   I/A  Insert at source line start/end\n\
     o/O  Open source line below/above   Esc  Return to Markdown\n\
     x  Delete source character/selection   u  Undo an edit\n\
+    dd  Delete source line   D  Delete to source line end\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\
     n/N  Next/reverse match   :noh / :nohlsearch Hide highlights\n\

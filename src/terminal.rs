@@ -259,7 +259,7 @@ pub struct Input {
     #[cfg(windows)]
     console: Option<windows::ConsoleInput>,
     #[cfg(windows)]
-    native_keys: windows::ApprovalKeys,
+    native_keys: windows::NativeRepeats,
 }
 
 impl Input {
@@ -271,7 +271,7 @@ impl Input {
             #[cfg(windows)]
             console: windows::ConsoleInput::probe(),
             #[cfg(windows)]
-            native_keys: windows::ApprovalKeys::default(),
+            native_keys: windows::NativeRepeats::default(),
         };
         let mode = input.image_mode();
         let reason = match mode {
@@ -500,9 +500,9 @@ mod windows {
     }
 
     #[derive(Default)]
-    pub(super) struct ApprovalKeys(u8);
+    pub(super) struct NativeRepeats(u8);
 
-    impl ApprovalKeys {
+    impl NativeRepeats {
         // crossterm's native Windows parser reports key-up but calls repeated
         // key-downs Press. VT characters bypass this release-based tracking.
         pub(super) fn classify(&mut self, input: BufferedInput) -> BufferedInput {
@@ -512,6 +512,7 @@ mod windows {
             let bit = match key.code {
                 KeyCode::Char('l' | 'L') => 1,
                 KeyCode::Char('o' | 'O') => 2,
+                KeyCode::Char('d' | 'D') => 4,
                 _ => return input,
             };
             if key.kind == KeyEventKind::Release {
@@ -540,7 +541,7 @@ mod windows {
         resize_pending: bool,
         resize_unconfirmed: bool,
         parser: VtInput,
-        native_keys: ApprovalKeys,
+        native_keys: NativeRepeats,
         keys: VecDeque<Event>,
     }
 
@@ -607,7 +608,7 @@ mod windows {
                 resize_pending: false,
                 resize_unconfirmed: false,
                 parser: VtInput::default(),
-                native_keys: ApprovalKeys::default(),
+                native_keys: NativeRepeats::default(),
                 keys: VecDeque::new(),
             };
             // Even on partial write or timeout keep the demultiplexer alive: a response may
@@ -1173,23 +1174,25 @@ mod windows {
         }
 
         #[test]
-        fn native_approval_key_requires_release_between_presses() {
-            let mut keys = ApprovalKeys::default();
-            let mut classify = |kind| {
-                let input = BufferedInput::Event(Event::Key(KeyEvent::new_with_kind(
-                    KeyCode::Char('l'),
-                    KeyModifiers::NONE,
-                    kind,
-                )));
-                match keys.classify(input) {
-                    BufferedInput::Event(Event::Key(key)) => key.kind,
-                    _ => panic!("expected classified key"),
-                }
-            };
-            assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
-            assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Repeat);
-            assert_eq!(classify(KeyEventKind::Release), KeyEventKind::Release);
-            assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
+        fn native_tracked_keys_require_release_between_presses() {
+            for ch in ['l', 'o', 'd'] {
+                let mut keys = NativeRepeats::default();
+                let mut classify = |kind| {
+                    let input = BufferedInput::Event(Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Char(ch),
+                        KeyModifiers::NONE,
+                        kind,
+                    )));
+                    match keys.classify(input) {
+                        BufferedInput::Event(Event::Key(key)) => key.kind,
+                        _ => panic!("expected classified key"),
+                    }
+                };
+                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
+                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Repeat);
+                assert_eq!(classify(KeyEventKind::Release), KeyEventKind::Release);
+                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
+            }
         }
 
         #[test]
@@ -1245,7 +1248,7 @@ mod windows {
                 resize_pending: false,
                 resize_unconfirmed: false,
                 parser: VtInput::default(),
-                native_keys: ApprovalKeys::default(),
+                native_keys: NativeRepeats::default(),
                 keys: VecDeque::new(),
             });
             console.accept_reply(Reply::Cell(10, 24), end);
@@ -1288,7 +1291,7 @@ mod windows {
                 resize_pending: false,
                 resize_unconfirmed: false,
                 parser: VtInput::default(),
-                native_keys: ApprovalKeys::default(),
+                native_keys: NativeRepeats::default(),
                 keys: VecDeque::new(),
             });
             let start = |c: &mut ConsoleInput, at| {

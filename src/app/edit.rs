@@ -22,6 +22,12 @@ pub(crate) enum CaretMotion {
     LineEnd,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineDelete {
+    Whole,
+    ToEnd,
+}
+
 #[derive(Clone)]
 struct State {
     text: Arc<String>,
@@ -219,6 +225,31 @@ impl EditBuffer {
         self.delete_ranges(at, std::slice::from_ref(&(at..end)))
     }
 
+    /// Delete a source line or its suffix, using the source span of the cursor.
+    pub(crate) fn delete_line(&mut self, target: Range<usize>, kind: LineDelete) -> bool {
+        let text = self.shared_text();
+        let at = target.start;
+        if target.is_empty() || !text.is_char_boundary(at) || !text.is_char_boundary(target.end) {
+            return false;
+        }
+        let line = Line::at(text, at);
+        let (at, range) = match kind {
+            LineDelete::Whole => {
+                // Like a VISUAL line deletion, the line itself is still a
+                // valid target when the cursor does not start at a grapheme.
+                let at = if is_boundary(text, at) {
+                    at
+                } else {
+                    line.start
+                };
+                (at, line.start..line.next)
+            }
+            LineDelete::ToEnd if target.end <= line.end => (at, at..line.end),
+            LineDelete::ToEnd => return false,
+        };
+        self.delete_ranges(at, std::slice::from_ref(&range))
+    }
+
     /// Delete exactly the union of the given source ranges in one undo step.
     /// Reject the entire edit if any endpoint is invalid. Sort and merge
     /// overlaps without filling gaps between ranges (e.g. Markdown delimiters).
@@ -363,7 +394,7 @@ fn boundary_after_deletion(text: &str, at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{CaretMotion, EditBuffer, InsertKind};
+    use super::{CaretMotion, EditBuffer, InsertKind, LineDelete};
     use std::sync::Arc;
 
     fn buffer(text: &str) -> EditBuffer {
@@ -583,6 +614,46 @@ mod tests {
         assert_state(&edit, "か\u{3099}\r\n", 0);
         assert!(edit.undo());
         assert_state(&edit, "か\u{3099}👩‍💻\r\n", 6);
+        assert!(!edit.undo());
+    }
+
+    #[test]
+    fn line_deletes_preserve_or_remove_the_existing_line_ending() {
+        for ending in ["\n", "\r\n"] {
+            let source = format!("h{ending}aか\u{3099}👩‍💻{ending}tail");
+            let start = 1 + ending.len();
+            let at = start + 1;
+            for (kind, expected, caret) in [
+                (LineDelete::Whole, format!("h{ending}tail"), start),
+                (LineDelete::ToEnd, format!("h{ending}a{ending}tail"), at),
+            ] {
+                let mut edit = buffer(&source);
+                assert!(edit.delete_line(at..at + "か\u{3099}".len(), kind));
+                assert_state(&edit, &expected, caret);
+                assert!(edit.undo());
+                assert_state(&edit, &source, at);
+                assert!(!edit.undo());
+            }
+        }
+    }
+
+    #[test]
+    fn line_deletes_do_not_consume_the_preceding_line_ending_at_eof() {
+        for (kind, expected) in [(LineDelete::Whole, "h\r\n"), (LineDelete::ToEnd, "h\r\na")] {
+            let mut edit = buffer("h\r\nab");
+            assert!(edit.delete_line(4..5, kind));
+            assert_eq!(edit.shared_text().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn delete_to_line_end_refuses_to_start_inside_a_grapheme_or_at_a_line_break() {
+        let source = "か\u{3099}\r\nlast";
+        let mut edit = buffer(source);
+        for target in [3..6, 6..8, 6..6] {
+            assert!(!edit.delete_line(target, LineDelete::ToEnd));
+            assert_state(&edit, source, 0);
+        }
         assert!(!edit.undo());
     }
 
