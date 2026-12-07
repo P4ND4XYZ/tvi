@@ -71,6 +71,7 @@ impl Layout<'_> {
         Layout {
             text,
             document: Some(Source::Shared(document)),
+            raw: self.raw,
             rows: self.rows,
             #[cfg(test)]
             search_len: self.search_len,

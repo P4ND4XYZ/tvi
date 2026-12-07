@@ -8,7 +8,7 @@ tviは端末でMarkdownやPDFを閲覧し、Markdownを編集・保存できる�
 
 | 文書 | 説明 |
 |---|---|
-| [Markdown表示](features/markdown.md) | UTF-8ファイルの読み込み・自動再読み込み、折り返し、ローカル画像とMermaidの図、起動時のエラー |
+| [Markdown表示](features/markdown.md) | 整形表示と原稿表示の切り替え、UTF-8ファイルの読み込み・自動再読み込み、折り返し、ローカル画像とMermaidの図、起動時のエラー |
 | [Markdownの編集と保存](features/editing.md) | 原稿の挿入・削除・取り消し、保存、未保存の変更と外部更新の扱い |
 | [Markdownの差分表示](features/vcs-diff.md) | チェックアウト版と作業ファイルを並べ、意味のある変更箇所を確認する |
 | [PDF表示](features/pdf.md) | 対応端末、開き方と初回表示、ページ送り、テキスト検索、Luaからの倍率変更と横移動 |

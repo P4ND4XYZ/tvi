@@ -12,6 +12,9 @@ struct TestHost {
     floats: RefCell<Floats>,
     opened_files: RefCell<Vec<(u64, PathBuf)>>,
     source_lines: RefCell<Vec<i64>>,
+    raw_markdown: Cell<bool>,
+    refuse_markdown_toggle: Cell<bool>,
+    notices: Cell<usize>,
     zooms: RefCell<Vec<f64>>,
     horizontal_moves: RefCell<Vec<i64>>,
 }
@@ -35,7 +38,9 @@ impl Host for TestHost {
         Ok(self.view.get())
     }
 
-    fn notify(&self, _message: &str) {}
+    fn notify(&self, _message: &str) {
+        self.notices.set(self.notices.get() + 1);
+    }
 
     fn document(&self, view: u64) -> Result<Option<DocumentInfo>, String> {
         if view != 0 || self.closed.get() {
@@ -73,6 +78,14 @@ impl Host for TestHost {
             return Err("view is closed".into());
         }
         self.source_lines.borrow_mut().push(line);
+        Ok(())
+    }
+
+    fn toggle_markdown_view(&self, _view: u64) -> Result<(), String> {
+        if self.refuse_markdown_toggle.get() {
+            return Err("toggle refused".into());
+        }
+        self.raw_markdown.set(!self.raw_markdown.get());
         Ok(())
     }
 
@@ -356,6 +369,63 @@ fn view_returns_only_the_displayed_formats_document_methods() -> mlua::Result<()
     "##,
         )
         .exec()?;
+    Ok(())
+}
+
+#[test]
+fn markdown_toggle_has_exact_results_and_checks_arguments_and_handle() -> mlua::Result<()> {
+    let host = Rc::new(TestHost::default());
+    host.shows(DocumentKind::Markdown);
+    let runtime = Runtime::new(host.clone());
+    runtime.install_api()?;
+    runtime
+        .lua
+        .load(
+            r#"
+        doc = tvi.ui.current_view():document()
+        for _, call in ipairs({
+            function() doc:toggle_markdown_view(nil) end,
+            function() doc:toggle_markdown_view("raw") end,
+        }) do
+            local ok, err = pcall(call)
+            assert(not ok and tostring(err):find("expected no arguments", 1, true))
+        end
+    "#,
+        )
+        .exec()?;
+    assert!(!host.raw_markdown.get());
+    for raw in [true, false] {
+        runtime
+            .lua
+            .load(
+                r#"
+            local result = table.pack(doc:toggle_markdown_view())
+            assert(result.n == 2 and result[1] == true and result[2] == nil)
+        "#,
+            )
+            .exec()?;
+        assert_eq!(host.raw_markdown.get(), raw);
+    }
+    host.refuse_markdown_toggle.set(true);
+    runtime
+        .lua
+        .load(
+            r#"
+        local result = table.pack(doc:toggle_markdown_view())
+        assert(result.n == 2 and result[1] == false and result[2] == "toggle refused")
+    "#,
+        )
+        .exec()?;
+    assert!(!host.raw_markdown.get());
+    host.shows(DocumentKind::Pdf);
+    runtime.lua.load(r#"
+        local pdf = tvi.ui.current_view():document()
+        assert(pdf:type() == "pdf")
+        assert(pdf.toggle_markdown_view == nil)
+        local result = table.pack(doc:toggle_markdown_view())
+        assert(result.n == 2 and result[1] == false and result[2] == "document is no longer displayed")
+    "#).exec()?;
+    assert_eq!(host.notices.get(), 0);
     Ok(())
 }
 

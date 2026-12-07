@@ -93,6 +93,10 @@ pub enum Action {
 
 pub struct App {
     document: Document,
+    markdown_source: bool,
+    // A history entry can keep its native formatted anchor until the first
+    // draw, while still offering a source fallback to an intervening toggle.
+    source_position: Option<(MarkdownPosition, bool)>,
     // Unlike Document::id, this changes on history restore, not on reload.
     display_epoch: u64,
     edit_revision: u64,
@@ -111,6 +115,24 @@ pub struct App {
 struct HistoryEntry {
     document: Document,
     anchor: ViewAnchor,
+    source_position: Option<MarkdownPosition>,
+    source_offsets: bool,
+}
+
+/// Positions in the original Markdown, independent of the displayed projection.
+#[derive(Clone, Copy)]
+pub(crate) struct MarkdownPosition {
+    anchor: usize,
+    line_target: Option<usize>,
+    cursor: Option<usize>,
+    search: Option<usize>,
+}
+
+impl MarkdownPosition {
+    pub(crate) fn with_search_from(mut self, other: Self) -> Self {
+        self.search = other.search.or(self.search);
+        self
+    }
 }
 
 /// 画像の行番号も記憶する。同じバイト位置では画像がキャプションより前に並ぶ。
@@ -318,6 +340,8 @@ impl App {
     pub fn from_document(document: Document) -> Self {
         Self {
             document,
+            markdown_source: false,
+            source_position: None,
             display_epoch: 0,
             edit_revision: 0,
             edited_position: None,
@@ -378,6 +402,91 @@ impl App {
         self.display_epoch
     }
 
+    pub(crate) fn markdown_source_selected(&self) -> bool {
+        self.markdown_source
+    }
+
+    pub(crate) fn showing_markdown_source(&self) -> bool {
+        self.markdown_source && self.comparison.is_none() && self.document.markdown().is_some()
+    }
+
+    pub(crate) fn switch_markdown_projection(&mut self, position: MarkdownPosition) {
+        self.markdown_source = !self.markdown_source;
+        self.stage_markdown_position(position);
+    }
+
+    pub(crate) fn markdown_position(
+        &self,
+        source_at: impl Fn(ViewAnchor) -> Option<usize>,
+    ) -> MarkdownPosition {
+        self.source_position
+            .map(|(position, _)| position)
+            .unwrap_or_else(|| MarkdownPosition {
+                anchor: source_at(self.viewport.anchor).unwrap_or(0),
+                line_target: self.viewport.line_target.and_then(&source_at),
+                cursor: self
+                    .edited_position
+                    .or_else(|| self.cursor_source().map(|span| span.start)),
+                search: self
+                    .document
+                    .markdown()
+                    .and_then(|md| source_at(ViewAnchor::text(md.search().target()?))),
+            })
+    }
+
+    pub(crate) fn stage_markdown_position(&mut self, position: MarkdownPosition) {
+        self.source_position = Some((position, true));
+        self.viewport.anchor = ViewAnchor::default();
+        self.viewport.line_target = None;
+        if let Some(md) = self.document.markdown_mut() {
+            md.search_mut().change_projection(None);
+        }
+    }
+
+    pub(crate) fn project_markdown_position(
+        &mut self,
+        rows: &impl ViewRows,
+        anchor_for: impl Fn(usize) -> Option<ViewAnchor>,
+    ) {
+        if let Some((position, true)) = self.source_position.take() {
+            self.viewport.anchor = anchor_for(position.anchor).unwrap_or_default();
+            self.viewport.line_target = position.line_target.and_then(&anchor_for);
+            let cursor = position
+                .cursor
+                .and_then(|byte| rows.cursor_grid()?.nearest_source(byte));
+            self.project_cursor(cursor);
+            if let Some(md) = self.document.markdown_mut() {
+                let target = position
+                    .search
+                    .and_then(anchor_for)
+                    .unwrap_or(self.viewport.anchor);
+                md.search_mut().change_projection(Some(target.byte));
+            }
+        }
+    }
+
+    pub(crate) fn capture_history_source(
+        &mut self,
+        id: u64,
+        source_at: impl Fn(ViewAnchor) -> Option<usize>,
+    ) {
+        if let Some(entry) = self.history.last_mut()
+            && entry.document.id == id
+            && entry.source_position.is_none()
+            && let Some(md) = entry.document.markdown()
+        {
+            entry.source_position = Some(MarkdownPosition {
+                anchor: source_at(entry.anchor).unwrap_or(0),
+                line_target: None,
+                cursor: None,
+                search: md
+                    .search()
+                    .target()
+                    .and_then(|byte| source_at(ViewAnchor::text(byte))),
+            });
+        }
+    }
+
     pub fn links(&self) -> &[DocumentLink] {
         self.document.links()
     }
@@ -395,6 +504,7 @@ impl App {
         document.inherit_search(&mut self.document);
         self.document = document;
         self.edited_position = None;
+        self.source_position = None;
         self.cursor = cursor::Cursor::default();
     }
 
@@ -404,12 +514,19 @@ impl App {
         }
         self.finish_source_insert();
         self.edited_position = None;
+        let showing_source = self.showing_markdown_source();
+        let source_offsets =
+            showing_source || self.source_position.is_some_and(|(_, project)| project);
         self.detach_comparison();
         self.display_epoch += 1;
-        self.document.freeze_for_history();
+        if !showing_source {
+            self.document.freeze_for_history();
+        }
         self.history.push(HistoryEntry {
             document: std::mem::replace(&mut self.document, document),
             anchor: self.viewport.anchor,
+            source_position: self.source_position.take().map(|(position, _)| position),
+            source_offsets,
         });
         self.viewport = Viewport::default();
         self.cursor = cursor::Cursor::default();
@@ -427,6 +544,7 @@ impl App {
             entry.document.reset_search();
             *self = Self {
                 display_epoch: self.display_epoch + 1,
+                markdown_source: self.markdown_source,
                 ..Self::from_document(entry.document)
             };
         }
@@ -451,6 +569,14 @@ impl App {
                 ..Viewport::default()
             };
             self.cursor = cursor::Cursor::default();
+            self.source_position = None;
+            if let Some(position) = entry.source_position {
+                if entry.source_offsets || self.showing_markdown_source() {
+                    self.stage_markdown_position(position);
+                } else {
+                    self.source_position = Some((position, false));
+                }
+            }
             self.notice = None;
         }
     }

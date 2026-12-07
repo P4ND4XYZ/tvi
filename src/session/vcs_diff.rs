@@ -18,7 +18,7 @@ use crate::{
     vcs,
 };
 
-use super::{Session, document_from_markdown, mermaid};
+use super::{Session, document_from_markdown, document_from_shared_markdown, mermaid};
 
 pub(super) mod presentation;
 use presentation::{Content, Install, Presentation, Purpose, ResultFrame, Status};
@@ -31,6 +31,7 @@ pub(super) struct Comparison {
     closing: Option<Closing>,
     presentation: Presentation,
     frame_epoch: Option<u64>,
+    source_origin: Option<(u64, super::MarkdownPosition)>,
     delivery: Option<Delivery>,
     #[cfg(test)]
     launch: Option<Launch>,
@@ -241,6 +242,9 @@ impl Comparison {
     }
 
     pub(super) fn depart(&mut self, epoch: u64) {
+        if self.source_origin.is_some_and(|(owner, _)| owner != epoch) {
+            self.source_origin = None;
+        }
         if self.active.as_ref().is_some_and(|a| a.key.epoch != epoch) {
             self.active = None;
         }
@@ -497,9 +501,15 @@ impl Session {
     /// resets edit history when the reloaded bytes happen to equal the buffer.
     pub(super) fn install_reloaded_markdown(&mut self, text: String) {
         let replacement = document_from_markdown(self.app.document_path(), text);
-        self.vcs_diff.presentation.job = None;
-        self.vcs_diff.presentation.set_frame(None);
+        let position = self
+            .app
+            .showing_markdown_source()
+            .then(|| self.markdown_position());
+        self.vcs_diff.retire();
         self.replace_watched_markdown(replacement, false);
+        if let Some(position) = position {
+            self.app.stage_markdown_position(position);
+        }
     }
 
     fn working_text_changed(&self, text: &Arc<String>) -> bool {
@@ -694,6 +704,7 @@ impl Session {
             query: Document::search_query_for_frame(&self.app),
             reuse: None,
         };
+        let source_selected = self.app.markdown_source_selected();
         let display = self
             .prepared
             .as_ref()
@@ -716,6 +727,11 @@ impl Session {
             }
         };
         if let Some(close) = &self.vcs_diff.closing {
+            if source_selected {
+                let changed = self.working_text_changed(&close.latest);
+                return (!changed || (self.app.mode() == Mode::Normal && !self.app.help_open()))
+                    .then_some((Purpose::Close(close.key), None, None));
+            }
             let work = (self.app.comparison().is_some()
                 || self.working_text_changed(&close.latest))
             .then(|| frame_work(None, content(&close.latest)));
@@ -725,6 +741,11 @@ impl Session {
             && let Some(computed) = &active.staged
         {
             let snapshot = computed.shown.as_ref().map(|shown| shown.snapshot.clone());
+            if source_selected && snapshot.is_none() {
+                let changed = self.working_text_changed(&active.latest);
+                return (!changed || (self.app.mode() == Mode::Normal && !self.app.help_open()))
+                    .then_some((Purpose::Compare(active.key), None, None));
+            }
             let work =
                 (snapshot.is_some() || self.working_text_changed(&active.latest) || active.reopen)
                     .then(|| frame_work(snapshot, content(&active.latest)));
@@ -816,11 +837,17 @@ impl Session {
     }
 
     fn publish_presentation(&mut self, purpose: Purpose, ready: Option<ResultFrame>) {
+        let source_selected = self.app.markdown_source_selected();
+        let from_source = source_selected && self.app.comparison().is_none() && ready.is_some();
+        let origin = from_source.then(|| self.markdown_position());
+        let mut source_return = None;
         let mut comparison = None;
         if let Purpose::Compare(key) = purpose {
             let mut active = self.vcs_diff.active.take().expect("matched comparison");
             let computed = active.staged.take().expect("prepared comparison");
-            if active.reopen || computed.shown.is_none() {
+            if source_selected && computed.shown.is_none() {
+                source_return = Some(active.latest.clone());
+            } else if active.reopen || computed.shown.is_none() {
                 self.app.close_comparison();
                 active.reopen = false;
             }
@@ -849,12 +876,20 @@ impl Session {
                 self.vcs_diff.active = Some(active);
             }
         } else if matches!(purpose, Purpose::Close(_)) {
-            self.app.close_comparison();
-            self.vcs_diff.delivery = self.vcs_diff.closing.take().and_then(|mut close| {
-                let mut delivery = close.delivery.take()?;
+            let close = self.vcs_diff.closing.take().expect("matched close");
+            if source_selected {
+                source_return = Some(close.latest);
+            } else {
+                self.app.close_comparison();
+            }
+            self.vcs_diff.delivery = close.delivery.map(|mut delivery| {
                 delivery.key = close.key;
-                Some(delivery)
+                delivery
             });
+        }
+        if let Some(text) = source_return {
+            self.restore_source_after_comparison(text);
+            return;
         }
         if let Some(ready) = ready {
             self.install_presentation(ready, comparison.is_some());
@@ -866,6 +901,30 @@ impl Session {
                 &navigation,
             );
             debug_assert!(installed);
+            if let Some(origin) = origin {
+                self.vcs_diff.source_origin = Some((self.app.display_epoch(), origin));
+                self.app.stage_markdown_position(origin);
+                self.drawn_cursor = None;
+            }
+        }
+    }
+
+    fn restore_source_after_comparison(&mut self, text: Arc<String>) {
+        let current = self.markdown_position();
+        let origin = self.vcs_diff.source_origin.take().map(|(_, origin)| origin);
+        let closed = self.app.close_comparison();
+        let changed = self.working_text_changed(&text);
+        if changed {
+            let document = document_from_shared_markdown(self.app.document_path(), text);
+            self.replace_watched_markdown(document, false);
+        }
+        if closed || changed {
+            self.vcs_diff.retire();
+            self.clear_markdown();
+            self.app.stage_markdown_position(
+                origin.map_or(current, |origin| origin.with_search_from(current)),
+            );
+            self.drawn_cursor = None;
         }
     }
 
@@ -913,7 +972,7 @@ impl Session {
             self.app.replace_document(document);
         }
         let id = self.app.document_id();
-        self.reload_positions = Some(id);
+        self.reload_positions = (!self.app.showing_markdown_source()).then_some(id);
         if let Some((request, _)) = &mut self.source_scroll
             && *request == old
         {

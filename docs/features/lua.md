@@ -77,6 +77,7 @@ COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキ�
 | `doc:links()` | Markdown | 対象リンクを出現順に返す。各候補は `id`、`label`、`target` を持つ |
 | `doc:resolve_link(id)` | Markdown | リンク先の絶対パスを `path, nil`、失敗時は `nil, err` として返す。リンク先の存在は確認しない |
 | `doc:scroll_to_line(line)` | Markdown | 元ファイルの1始まりの行へ本文をスクロールする。指定行に選べる文字があればカーソルも移す。戻り値なし |
+| `doc:toggle_markdown_view()` | Markdown | [整形表示と原稿表示](markdown.md#整形表示と原稿表示の切り替え)を切り替える |
 | `doc:open_vcs_diff(opts?)` | Markdown | [差分表示](vcs-diff.md)を非同期で開く |
 | `doc:close_vcs_diff()` | Markdown | 差分表示を閉じるか、準備中の要求を取り消す。閉じていれば何もしない。戻り値なし |
 | `doc:next_diff()` / `doc:prev_diff()` | Markdown | 次／前の変更箇所を選ぶ。実際に選んだときだけ `true`。非表示、差分なし、指定方向の端では `false` |
@@ -86,7 +87,23 @@ COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキ�
 
 Markdown専用メソッドはPDFハンドルになく、PDF専用メソッドはMarkdownハンドルにありません。
 文書ハンドルは取得元のビューでその文書を表示している間だけ有効です。
-無効なハンドルでは `path`・`project_root`・`resolve_link` は `nil, err` を返します。`set_zoom` と `open_vcs_diff` は `false, err`、他の文書メソッドはLuaエラーになります。
+無効なハンドルでは `path`・`project_root`・`resolve_link` は `nil, err` を返します。`set_zoom`・`open_vcs_diff`・`toggle_markdown_view` は `false, err`、他の文書メソッドはLuaエラーになります。
+
+### Markdown表示の切り替え
+
+`doc:toggle_markdown_view()` は引数を取りません。明示的な `nil` などを渡すとLuaエラーになります。引数が正しければ2値を返し、成功時は `true, nil`、無効なハンドルや切り替えを拒否した場合は `false, err`（理由の文字列）です。自動通知は行いません。
+通常のMarkdown本文をNORMALで開いているときに使えます。差分表示の準備中・表示中・閉じる途中や、フロート・確認画面・ヘルプで本文を操作できない間は拒否します。未保存でも使え、同じ有効なハンドルで繰り返し切り替えられます。
+
+既定キーはありません。たとえば `init.lua` に次のように登録します。
+
+```lua
+tvi.keymap.set("normal", "z", function()
+    local doc = tvi.ui.current_view():document()
+    if not doc or doc:type() ~= "md" then return end
+    local ok, err = doc:toggle_markdown_view()
+    if not ok then tvi.ui.notify(err) end
+end)
+```
 
 ### 差分表示の完了
 

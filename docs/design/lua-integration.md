@@ -17,6 +17,7 @@ flowchart LR
 ```
 
 Lua連携層は `init.lua` の読み込み、公開APIとコールバックの実行、ハンドルの検証を担当します。Luaからの閲覧操作は、`session` が実装する `lua::Host` を介してRustの閲覧・UI基盤に渡します。このため、`lua` は `session` に依存しません。フロート設定とキーマップには `ui` の型を使います。
+Markdownの表示切り替えも `lua::Host` に渡します。Lua側では表示の種類を保持せず、切り替え可否と本文レイアウトの更新は `session` が扱います。
 
 Luaの組み込みには `mlua` の `lua54` と `vendored` を使います。`mlua` の型はLua連携層に閉じ込め、`app` やMarkdown adapterはLuaに依存しません。Markdownのリンクはadapterが抽出し、LuaではMarkdownを再解釈しません。
 

@@ -1,6 +1,6 @@
 use std::{path::PathBuf, rc::Weak};
 
-use mlua::{AnyUserData, Error, Lua, Table, UserData, UserDataMethods, Value};
+use mlua::{AnyUserData, Error, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use super::{Host, State, VcsDiffCallback, ViewHandle, live_state};
 
@@ -128,6 +128,22 @@ impl UserData for MarkdownHandle {
             doc.0
                 .with_host(|host, view| host.scroll_to_line(view, line))
                 .map_err(Error::runtime)
+        });
+        methods.add_method("toggle_markdown_view", |_, doc, args: MultiValue| {
+            if !args.is_empty() {
+                return Err(Error::runtime(
+                    "toggle_markdown_view: expected no arguments",
+                ));
+            }
+            Ok(
+                match doc
+                    .0
+                    .with_host(|host, view| host.toggle_markdown_view(view))
+                {
+                    Ok(()) => (true, None),
+                    Err(error) => (false, Some(error)),
+                },
+            )
         });
         methods.add_method("open_vcs_diff", |_, doc, opts: Value| {
             let result = doc

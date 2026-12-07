@@ -99,6 +99,18 @@ impl Layout<'_> {
         linewise: bool,
         trailing_newline: bool,
     ) -> String {
+        if let Some(raw) = &self.raw {
+            let bytes = raw.selection(selection);
+            let text = &raw.text[bytes];
+            return if linewise && !trailing_newline {
+                text.strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix('\n'))
+                    .unwrap_or(text)
+                    .to_owned()
+            } else {
+                text.to_owned()
+            };
+        }
         let mut body = self.selected_body(selection, linewise).text;
         if !body.is_empty() && linewise && trailing_newline {
             body.push('\n');
@@ -111,18 +123,27 @@ impl Layout<'_> {
         span: SourceSpan,
         linewise: bool,
     ) -> Option<(String, Range<usize>)> {
+        if let Some(raw) = &self.raw {
+            let bytes = raw.selection(span);
+            return (!bytes.is_empty()).then(|| (raw.text[bytes.clone()].to_owned(), bytes));
+        }
         let body = self.selected_body(span, linewise);
         let bounds = body.bounds()?;
         Some((body.text, bounds))
     }
 
     pub(super) fn selection_matches(&self, query: &str) -> Vec<crate::app::TextHit> {
-        let Some(grid) = self.cursor.as_ref() else {
-            return Vec::new();
-        };
         if query.is_empty() {
             return Vec::new();
         }
+        if let Some(raw) = &self.raw {
+            return overlapping_starts(&raw.text, query)
+                .map(|start| crate::app::TextHit::plain(start..start + query.len()))
+                .collect();
+        }
+        let Some(grid) = self.cursor.as_ref() else {
+            return Vec::new();
+        };
         let body = self.selected_body(
             SourceSpan {
                 start: 0,

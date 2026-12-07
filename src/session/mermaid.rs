@@ -1233,6 +1233,54 @@ mod tests {
     }
 
     #[test]
+    fn history_allows_first_mermaid_conversion_after_source_only_visit() {
+        use crate::terminal::CellSizeStatus::Ready;
+
+        let (entered, calls) = mpsc::channel();
+        let renderer = Mermaid::scripted(move |source, _, _| {
+            entered.send(source.trim().to_owned()).unwrap();
+            Ok(rgba(1, 1))
+        });
+        let mut state = Session::with_images(
+            document_from_markdown(Path::new("first.md"), "first".into()),
+            MODE,
+            Some(renderer),
+        );
+        let open = |state: &mut Session, path: &str, text: &str| {
+            let id = state.app.document_id();
+            state
+                .app
+                .open_document(document_from_markdown(Path::new(path), text.into()));
+            state.archive_markdown(id);
+        };
+        let source = "```mermaid\nfirst diagram\n```";
+        state.toggle_markdown_view().unwrap();
+        open(&mut state, "diagram.md", source);
+        let raw = state.markdown_layout(None, 40, MODE).unwrap();
+        assert_eq!(raw.body_search_text(), source);
+        assert!(state.prepared.is_none());
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        open(&mut state, "last.md", "last");
+        state.apply(Action::JumpBack, &[], "");
+        let raw = state.markdown_layout(None, 40, MODE).unwrap();
+        assert_eq!(raw.body_search_text(), source);
+        assert!(state.prepared.is_none());
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        state.toggle_markdown_view().unwrap();
+        let (display, _) = mermaid_test_frame(&mut state, 40, MODE, Ready);
+        assert!(
+            display.has_pending_mermaid(),
+            "first conversion was not scheduled"
+        );
+        drop(display);
+        start(&mut state, shot(40));
+        assert_eq!(calls.recv_timeout(GATE_WAIT).unwrap(), "first diagram");
+        assert_eq!(settle(&mut state).document.images.len(), 1);
+    }
+
+    #[test]
     fn history_does_not_retry_buffered_success_or_failure() {
         let (root, path) = fixture("```mermaid\nsuccess\n```\n\n```mermaid\ninvalid\n```");
         let other = root.path().join("other.md");

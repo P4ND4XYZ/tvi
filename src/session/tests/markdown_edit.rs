@@ -43,23 +43,19 @@ impl EditorHarness {
 
     fn with_layout<T>(&self, use_layout: impl FnOnce(&Layout<'_>) -> T) -> T {
         let state = self.session.borrow();
-        if state.app.mode() == Mode::Insert || state.app.document().as_pdf().is_some() {
-            drop(state);
-            return use_layout(&Layout::empty_pdf());
-        }
-        if let Some(frame) = state.vcs_diff.frame().cloned() {
-            drop(state);
-            return use_layout(&frame.layout);
-        }
-        let comparison = state.app.comparison().cloned();
+        let managed = state.vcs_diff.frame().cloned();
+        let ordinary = state
+            .drawn_markdown
+            .as_ref()
+            .map(|(_, layout)| layout.clone());
         drop(state);
-        let display = self.session.borrow_mut().display();
-        use_layout(&markdown_frame_layout(
-            &display,
-            comparison.as_deref(),
-            self.terminal.backend().buffer().area.width,
-            ImageMode::Text,
-        ))
+        use_layout(
+            managed
+                .as_ref()
+                .map(|frame| &frame.layout)
+                .or(ordinary.as_deref())
+                .unwrap_or(&Layout::empty_pdf()),
+        )
     }
 
     fn draw(&mut self) {
@@ -76,14 +72,17 @@ impl EditorHarness {
                     .unwrap();
                 return;
             } else {
-                let display = state.display();
-                Layout::prepare(
-                    &display.document,
-                    state.app.comparison().map(Arc::as_ref),
-                    width,
-                    &display.images,
-                    ImageMode::Text,
-                )
+                let display = (!state.app.showing_markdown_source()).then(|| state.display());
+                let layout = Rc::new(
+                    state
+                        .markdown_layout(display.as_deref(), width, ImageMode::Text)
+                        .unwrap(),
+                );
+                state.drawn_markdown = Some((state.app.document_id(), layout.clone()));
+                drop(state);
+                term.draw(|f| session.borrow_mut().draw(f, &layout, &self.runtime))
+                    .unwrap();
+                return;
             }
         };
         term.draw(|f| session.borrow_mut().draw(f, &layout, &self.runtime))
@@ -159,6 +158,11 @@ impl EditorHarness {
         self.terminal.backend_mut().get_cursor_position().unwrap()
     }
 
+    fn toggle_view(&mut self) {
+        self.session.borrow_mut().toggle_markdown_view().unwrap();
+        self.draw();
+    }
+
     fn begin_comparison(&self) -> super::super::vcs_diff::Geometry {
         let mut state = self.session.borrow_mut();
         state.vcs_diff.set_launcher(Box::new(|work, cancelled| {
@@ -177,6 +181,151 @@ impl EditorHarness {
             mode: ImageMode::Text,
         }
     }
+}
+
+#[test]
+fn toggle_uses_the_current_source_without_changing_edit_or_document_generations() {
+    let mut h = EditorHarness::new("**alpha**", 40, 6);
+    let epoch = h.session.borrow().app.display_epoch();
+    assert_eq!(h.row(0).trim_end(), "alpha");
+
+    h.press([Char('i'), Char('!'), Esc]);
+    assert_eq!(h.source(), "**!alpha**");
+    assert_eq!(h.row(0).trim_end(), "!alpha");
+    // The insert caret is immediately after '!', on the original 'a'.
+    let original_cursor = Some(SourceSpan { start: 3, end: 4 });
+    assert_eq!(h.session.borrow().app.cursor_source(), original_cursor);
+    let revision = h.session.borrow().app.edit_revision();
+    h.toggle_view();
+    assert_eq!(h.row(0).trim_end(), "**!alpha**");
+    assert_eq!(h.cursor().x, 3);
+    {
+        let state = h.session.borrow();
+        assert_eq!(state.app.cursor_source(), original_cursor);
+        assert!(state.app.markdown_dirty());
+        assert_eq!(state.app.edit_revision(), revision);
+        assert_eq!(state.app.display_epoch(), epoch);
+        assert!(state.prepared.is_none());
+    }
+
+    h.press([Char('u'), Char('^'), Char('i'), Char('?')]);
+    assert_eq!(h.mode(), Mode::Insert);
+    assert_eq!(h.row(0).trim_end(), "?**alpha**");
+    h.press([Esc]);
+    assert_eq!(h.row(0).trim_end(), "?**alpha**");
+    h.press([Char('u')]);
+    assert_eq!(h.row(0).trim_end(), "**alpha**");
+    h.press([Char('^')]);
+    h.toggle_view();
+    assert_eq!(h.row(0).trim_end(), "alpha");
+    assert_eq!(h.cursor().x, 0);
+    assert!(!h.session.borrow().app.markdown_dirty());
+}
+
+#[test]
+fn toggle_reconciles_search_and_rejects_non_normal_modes_without_side_effects() {
+    let mut h = EditorHarness::new("**alpha** and **beta**", 40, 6);
+    h.type_chars("?**");
+    h.press([Enter]);
+    assert_eq!(h.session.borrow().app.search_selection(), None);
+    h.toggle_view();
+    assert_eq!(h.session.borrow().app.search_selection(), Some((1, 4)));
+    assert!(h.session.borrow().app.highlights().0.is_empty());
+    h.press([Char('n')]);
+    assert_eq!(h.session.borrow().app.search_selection(), Some((4, 4)));
+    assert_eq!(h.session.borrow().app.highlights().0.len(), 4);
+
+    for key in [Char('v'), Char('i'), Char(':'), Char('/')] {
+        h.press([key]);
+        let mut state = h.session.borrow_mut();
+        state.app.set_notice("original".into());
+        let mode = state.app.mode();
+        let revision = state.markdown_view_revision;
+        assert_ne!(mode, Mode::Normal);
+        assert!(!state.toggle_markdown_view().unwrap_err().is_empty());
+        assert_eq!(state.app.mode(), mode);
+        assert_eq!(state.app.notice(), Some("original"));
+        assert_eq!(state.markdown_view_revision, revision);
+        drop(state);
+        h.press([Esc]);
+        assert!(h.row(0).starts_with("**alpha**"));
+    }
+
+    let mut state = h.session.borrow_mut();
+    state.toggle_markdown_view().unwrap();
+    state.toggle_markdown_view().unwrap();
+    drop(state);
+    h.draw();
+    assert_eq!(h.session.borrow().app.search_selection().unwrap().1, 4);
+    h.toggle_view();
+    assert_eq!(h.session.borrow().app.search_query(), "**");
+    assert_eq!(h.session.borrow().app.search_selection(), None);
+}
+
+#[test]
+fn history_and_reload_follow_the_current_markdown_view() {
+    let text = "**first**\n\n**second**\n\n**third**\n\n**fourth**";
+    let mut h = EditorHarness::new(text, 40, 2);
+    h.press([Char('G')]);
+    {
+        let mut state = h.session.borrow_mut();
+        let id = state.app.document_id();
+        state.app.open_document(document_from_markdown(
+            Path::new("second.md"),
+            "**next**".into(),
+        ));
+        state.archive_markdown(id);
+    }
+    h.draw();
+    h.toggle_view();
+    assert_eq!(h.row(0).trim_end(), "**next**");
+    h.with_layout(|layout| h.session.borrow_mut().apply(Action::JumpBack, layout, ""));
+    h.draw();
+    assert!(h.row(0).starts_with("**fourth**"));
+    h.session
+        .borrow_mut()
+        .install_reloaded_markdown(format!("{text}!"));
+    h.draw();
+    assert!(h.row(0).starts_with("**fourth**!"));
+}
+
+#[test]
+fn comparison_temporarily_uses_formatted_view_and_closes_to_latest_source() {
+    let mut h = EditorHarness::new("**alpha**", 48, 7);
+    h.toggle_view();
+    let geometry = h.begin_comparison();
+    assert!(
+        !h.session
+            .borrow_mut()
+            .toggle_markdown_view()
+            .unwrap_err()
+            .is_empty()
+    );
+    h.draw();
+    assert_eq!(h.row(0).trim_end(), "**alpha**");
+    assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
+    h.draw();
+    assert!(h.row(0).contains("alpha"));
+    assert!(!h.row(0).contains("**"));
+    assert!(
+        !h.session
+            .borrow_mut()
+            .toggle_markdown_view()
+            .unwrap_err()
+            .is_empty()
+    );
+    {
+        let mut state = h.session.borrow_mut();
+        assert!(!state.accept_watched_markdown("**alpha** updated".into()));
+        state.close_vcs_diff();
+        assert!(!state.toggle_markdown_view().unwrap_err().is_empty());
+        assert!(state.advance_vcs_diff(geometry, true));
+    }
+    h.draw();
+    assert_eq!(h.row(0).trim_end(), "**alpha** updated");
+    assert!(h.session.borrow().vcs_diff.frame().is_none());
+    h.toggle_view();
+    assert_eq!(h.row(0).trim_end(), "alpha updated");
 }
 
 #[test]
@@ -379,6 +528,55 @@ fn insert_is_not_a_prompt_or_lua_mapping_mode_and_float_has_priority() {
     assert_eq!(h.mode(), Mode::Insert);
     h.press([Esc]);
     assert_eq!(h.mode(), Mode::Normal);
+}
+
+#[test]
+fn normal_lua_mapping_toggles_the_same_markdown_handle_in_the_drawn_body() {
+    let scratch = Scratch::new().unwrap();
+    let init = scratch
+        .init(
+            r#"
+        local doc = tvi.ui.current_view():document()
+        tvi.keymap.set("normal", "z", function()
+            local ok, err = doc:toggle_markdown_view()
+            assert(ok, err)
+        end)
+    "#,
+        )
+        .unwrap();
+    let assert_body = |h: &EditorHarness, cells: &[Option<&str>]| {
+        let buffer = h.terminal.backend().buffer();
+        for x in 0..buffer.area.width {
+            // A wide glyph covers its continuation column on screen, but TestBackend
+            // retains the preceding frame's cell there. Check all other columns.
+            if let Some(symbol) = cells.get(usize::from(x)).copied().unwrap_or(Some(" ")) {
+                assert_eq!(buffer[(x, 0)].symbol(), symbol, "body column {x}");
+            }
+        }
+    };
+    for (source, formatted, raw) in [
+        (
+            "**字**",
+            &[Some("字"), None][..],
+            &[Some("*"), Some("*"), Some("字"), None, Some("*"), Some("*")][..],
+        ),
+        (
+            "**x**",
+            &[Some("x")][..],
+            &[Some("*"), Some("*"), Some("x"), Some("*"), Some("*")][..],
+        ),
+    ] {
+        let doc = document_from_markdown(Path::new("edit.md"), source.into());
+        let mut h = EditorHarness::with_document(doc, 40, 6, Some(init.clone()));
+        assert_body(&h, formatted);
+        for body in [raw, formatted] {
+            h.press([Char('z')]);
+            assert_body(&h, body);
+            assert_eq!(h.source(), source);
+            assert!(!h.session.borrow().app.markdown_dirty());
+            assert_eq!(h.session.borrow().app.notice(), None);
+        }
+    }
 }
 
 #[test]

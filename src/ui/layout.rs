@@ -4,6 +4,7 @@ pub(super) mod diff;
 pub(crate) mod pdf_marks;
 mod pdf_zoom;
 mod prepared;
+mod source;
 mod table;
 
 use std::{ops::Range, sync::Arc};
@@ -60,6 +61,7 @@ pub struct Layout<'a> {
     search_len: usize,
     reflowed: Vec<(Range<usize>, Range<usize>)>,
     document: Option<prepared::Source<'a>>,
+    raw: Option<source::Raw>,
     cursor: Option<CursorGrid>,
     logical_rows: Vec<usize>,
     images: Vec<PlacedImage>,
@@ -88,6 +90,7 @@ impl Layout<'static> {
             search_len: 0,
             reflowed: Vec::new(),
             document: None,
+            raw: None,
             cursor: None,
             logical_rows: Vec::new(),
             images: Vec::new(),
@@ -203,6 +206,7 @@ impl<'a> Layout<'a> {
             search_len: document.search_text().len(),
             reflowed: Vec::new(),
             document: Some(prepared::Source::Borrowed(document)),
+            raw: None,
             cursor: None,
             logical_rows: Vec::with_capacity(original.lines.len() + 1),
             images: Vec::new(),
@@ -282,13 +286,20 @@ impl<'a> Layout<'a> {
     }
 
     pub(crate) fn cursor_for_source_line(&self, line: usize) -> Option<CursorCell> {
-        let bytes = self.document.as_deref()?.source_map.line(line)?;
+        let bytes = if let Some(raw) = &self.raw {
+            raw.line(line)?
+        } else {
+            self.document.as_deref()?.source_map.line(line)?
+        };
         self.cursor.as_ref()?.on_source_line(bytes.start, bytes.end)
     }
 
     pub(crate) fn row_for_source_line(&self, line: usize) -> Option<usize> {
         if self.rows.is_empty() {
             return None;
+        }
+        if let Some(raw) = &self.raw {
+            return self.logical_rows.get(raw.line_index(line)?).copied();
         }
         let positions = &self.document.as_deref()?.source_positions;
         let last = positions.len().checked_sub(1)?;
@@ -572,6 +583,9 @@ impl<'a> Layout<'a> {
 
 impl ViewRows for Layout<'_> {
     fn body_search_text(&self) -> &str {
+        if let Some(raw) = &self.raw {
+            return raw.text.as_str();
+        }
         self.document
             .as_deref()
             .map_or("", RenderedMarkdown::search_text)
@@ -610,6 +624,9 @@ impl ViewRows for Layout<'_> {
             .logical_rows
             .partition_point(|&start| start <= row)
             .checked_sub(1)?;
+        if let Some(raw) = &self.raw {
+            return raw.starts.get(logical).copied();
+        }
         self.document
             .as_deref()?
             .source_map
@@ -630,6 +647,9 @@ impl ViewRows for Layout<'_> {
     }
 
     fn row_at(&self, position: ViewAnchor) -> usize {
+        if self.raw.is_some() {
+            return self.raw_row_at(position);
+        }
         // 表は、先行列の続きより後続列の先頭が上に来ることがある。
         self.table_row_at(position.byte).unwrap_or_else(|| {
             self.comparison.as_ref().map_or_else(

@@ -242,6 +242,11 @@ impl App {
         grid.index(self.cursor.point?).map(|i| grid.cells[i])
     }
 
+    pub(super) fn project_cursor(&mut self, cell: Option<CursorCell>) {
+        self.cursor.point = cell.as_ref().map(CursorCell::point);
+        self.cursor.column = None;
+    }
+
     pub(crate) fn visual_line(&self) -> bool {
         matches!(self.cursor.selection, Some(Selection::Line(_)))
     }

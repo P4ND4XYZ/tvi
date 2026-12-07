@@ -149,6 +149,17 @@ fn find(query: &str, kind: MatchKind, text: &str, rows: &impl super::ViewRows) -
 }
 
 impl Search {
+    pub(super) fn target(&self) -> Option<usize> {
+        self.pending_target
+            .or_else(|| self.current().map(|hit| hit.anchor))
+    }
+
+    pub(super) fn change_projection(&mut self, target: Option<usize>) {
+        self.pending_target = target.filter(|_| !self.query.is_empty());
+        self.matches.clear();
+        self.selected = None;
+    }
+
     pub(super) fn invalidate_offsets(&mut self) {
         if !self.query.is_empty() {
             self.pending_target = self

@@ -103,7 +103,7 @@ impl Markdown {
         self.search = Search::default();
     }
 
-    pub(super) fn search(&self) -> &Search {
+    pub(in crate::app) fn search(&self) -> &Search {
         &self.search
     }
 

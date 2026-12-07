@@ -13,7 +13,7 @@ use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use ratatui::layout::{Position, Size};
 
 use crate::{
-    app::{Action, App, CommandRequest, Direction, Document, Mode, ViewRows},
+    app::{Action, App, CommandRequest, Direction, Document, MarkdownPosition, Mode, ViewRows},
     files,
     logging::{self, Level},
     lua::{DocumentInfo, DocumentKind, FileOpen, Host, LuaLink, Runtime, VcsDiffCallback},
@@ -59,6 +59,8 @@ struct Session {
     prepared: Option<(u64, Rc<mermaid::PreparedDisplay>)>,
     reload_positions: Option<u64>,
     vcs_diff: vcs_diff::Comparison,
+    markdown_view_revision: u64,
+    drawn_markdown: Option<(u64, Rc<Layout<'static>>)>,
     source_scroll: Option<(u64, usize)>,
     drawn_cursor: Option<DrawnCursor>,
     editor_top: usize,
@@ -117,6 +119,8 @@ impl Session {
             prepared: None,
             reload_positions: None,
             vcs_diff: vcs_diff::Comparison::default(),
+            markdown_view_revision: 0,
+            drawn_markdown: None,
             source_scroll: None,
             drawn_cursor: None,
             editor_top: 0,
@@ -315,9 +319,25 @@ impl Session {
         self.mermaid_target = None;
         self.mermaid_received = None;
         self.prepared = None;
+        self.drawn_markdown = None;
     }
 
     fn archive_markdown(&mut self, id: u64) {
+        let ordinary = self.drawn_markdown.take();
+        if let Some(layout) = self
+            .vcs_diff
+            .frame()
+            .map(|frame| &frame.layout)
+            .or_else(|| {
+                ordinary
+                    .as_ref()
+                    .filter(|(doc, _)| *doc == id)
+                    .map(|(_, layout)| layout.as_ref())
+            })
+        {
+            self.app
+                .capture_history_source(id, |anchor| layout.source_at_anchor(anchor));
+        }
         let staged = self.vcs_diff.staged_outcomes(id);
         self.vcs_diff.depart(self.app.display_epoch());
         let received = self.mermaid_received.take();
@@ -335,6 +355,63 @@ impl Session {
             );
         }
         self.prepared = None;
+    }
+
+    fn markdown_position(&self) -> MarkdownPosition {
+        let layout = self
+            .vcs_diff
+            .frame()
+            .map(|frame| &frame.layout)
+            .or_else(|| {
+                self.drawn_markdown
+                    .as_ref()
+                    .filter(|(doc, _)| *doc == self.app.document_id())
+                    .map(|(_, layout)| layout.as_ref())
+            });
+        self.app
+            .markdown_position(|anchor| layout.and_then(|layout| layout.source_at_anchor(anchor)))
+    }
+
+    fn toggle_markdown_view(&mut self) -> Result<(), String> {
+        if self.app.document().markdown().is_none() {
+            return Err("No Markdown document is displayed.".into());
+        }
+        if !self.body_uninterrupted() {
+            return Err("Markdown view can only be toggled in the normal body view.".into());
+        }
+        if self.app.comparison().is_some() || self.vcs_diff.accepting_saved_right() {
+            return Err("Close the Markdown comparison before toggling the view.".into());
+        }
+        self.app
+            .switch_markdown_projection(self.markdown_position());
+        self.markdown_view_revision += 1;
+        self.vcs_diff.retire();
+        self.clear_markdown();
+        self.drawn_cursor = None;
+        Ok(())
+    }
+
+    /// Selects the ordinary layout used by both rendering and input. A source
+    /// frame never asks the formatted renderer for images or Mermaid work.
+    fn markdown_layout(
+        &self,
+        display: Option<&mermaid::PreparedDisplay>,
+        width: u16,
+        mode: ImageMode,
+    ) -> Option<Layout<'static>> {
+        if self.app.showing_markdown_source() {
+            let text = self.app.document().markdown()?.shared_text().clone();
+            Some(Layout::from_source(text, width))
+        } else {
+            let display = display?;
+            Some(Layout::prepare(
+                &display.document,
+                self.app.comparison().map(Arc::as_ref),
+                width,
+                &display.images,
+                mode,
+            ))
+        }
     }
 
     fn sync_mermaid_viewport(&mut self, viewport: Option<mermaid::Viewport>) {
@@ -474,6 +551,8 @@ impl Session {
             }
             return;
         }
+        self.app
+            .project_markdown_position(layout, |byte| layout.anchor_for_source(byte));
         self.app.reflow(layout, usize::from(body.height));
         if let Some((id, line)) = self.source_scroll.take()
             && id == self.app.document_id()
@@ -888,6 +967,11 @@ impl Host for RefCell<Session> {
         Ok(())
     }
 
+    fn toggle_markdown_view(&self, view: u64) -> Result<(), String> {
+        validate_view(view)?;
+        self.borrow_mut().toggle_markdown_view()
+    }
+
     fn open_vcs_diff(
         &self,
         view: u64,
@@ -1035,17 +1119,31 @@ fn run_document(
     )?;
     let mut image_mode = terminal_input.image_mode();
     let mut width = size.width;
-    let (document_id, epoch, edit_revision, insert, markdown, wants_mermaid, comparison, owned) = {
+    let (
+        document_id,
+        epoch,
+        edit_revision,
+        view_revision,
+        insert,
+        markdown,
+        formatted,
+        wants_mermaid,
+        comparison,
+        owned,
+    ) = {
         let mut state = session.borrow_mut();
         let insert = state.app.mode() == Mode::Insert;
         let markdown = state.app.document().as_pdf().is_none() && !insert;
-        let wants_mermaid = markdown && state.display().watches_mermaid_viewport();
+        let formatted = markdown && !state.app.showing_markdown_source();
+        let wants_mermaid = formatted && state.display().watches_mermaid_viewport();
         (
             state.app.document_id(),
             state.app.display_epoch(),
             state.app.edit_revision(),
+            state.markdown_view_revision,
             insert,
             markdown,
+            formatted,
             wants_mermaid,
             state.app.comparison().cloned(),
             state.vcs_diff.frame().cloned(),
@@ -1076,7 +1174,7 @@ fn run_document(
     // Keep the rendered document alive for layout/input, but don't borrow it
     // until the actual frame (possibly autoresized) has checked the handoff.
     let prepared = OnceCell::new();
-    let mut markdown_layout: Option<Layout<'_>> = None;
+    let mut markdown_layout: Option<Rc<Layout<'static>>> = None;
     let mut pdf_layout: Option<pdf::PlacedPage> = None;
     let blank = Layout::empty_pdf();
     let mut updates = None;
@@ -1085,6 +1183,7 @@ fn run_document(
             || state.app.document_id() != document_id
             || state.app.display_epoch() != epoch
             || state.app.edit_revision() != edit_revision
+            || state.markdown_view_revision != view_revision
             || (state.app.mode() == Mode::Insert) != insert
     };
     let presentation_changed = |state: &Session| match (&owned, state.vcs_diff.frame()) {
@@ -1119,7 +1218,7 @@ fn run_document(
                 session.edit_files.hide();
             }
             retired.extend(session.vcs_diff.retired_images());
-            let md = (markdown && owned.is_none()).then(|| {
+            let md = (formatted && owned.is_none()).then(|| {
                 prepared.get_or_init(|| {
                     let cells = if session.mermaid_received.is_some() {
                         observe_terminal_size(terminal_input, previous_size, drawn_size);
@@ -1136,21 +1235,27 @@ fn run_document(
             });
             if width != area.width
                 || image_mode != mode
-                || (markdown_layout.is_none() && md.is_some())
+                || (markdown_layout.is_none() && markdown && owned.is_none())
             {
                 width = area.width;
                 image_mode = mode;
                 if let Some(layout) = &markdown_layout {
                     retired.extend(layout.transmitted_ids());
                 }
-                markdown_layout =
-                    md.map(|md| Layout::with_shared_images(&md.document, width, &md.images, mode));
+                if markdown && owned.is_none() {
+                    markdown_layout = session
+                        .markdown_layout(md.map(Rc::as_ref), width, mode)
+                        .map(Rc::new);
+                }
             }
+            session.drawn_markdown = markdown_layout
+                .as_ref()
+                .map(|layout| (document_id, layout.clone()));
             session.sync_pdf_layout(drawn_size, mode, &mut pdf_layout, retired);
             let layout = owned
                 .as_ref()
                 .map(|owned| &owned.layout)
-                .or(markdown_layout.as_ref())
+                .or(markdown_layout.as_deref())
                 .or_else(|| {
                     session.pdf_geometry.ok()?;
                     pdf_layout.as_deref()
@@ -1214,7 +1319,7 @@ fn run_document(
         let layout = owned
             .as_ref()
             .map(|owned| &owned.layout)
-            .or(markdown_layout.as_ref())
+            .or(markdown_layout.as_deref())
             .or(pdf_layout
                 .as_deref()
                 .filter(|_| session.borrow().pdf_geometry.is_ok()))
@@ -1347,7 +1452,7 @@ fn run_document(
     let result = result.and(terminal::check(
         terminal::delete_images(
             markdown_layout
-                .as_ref()
+                .as_deref()
                 .or(pdf_layout.as_deref())
                 .into_iter()
                 .flat_map(Layout::transmitted_ids),
@@ -1371,7 +1476,14 @@ fn run_document(
     let mut state = session.borrow_mut();
     let stopped = terminal_input.exit_requested() || result.is_err() || state.app.should_quit();
     if stopped || departed(&state) {
-        state.pdf.depart(document_id);
+        if stopped
+            || state.app.document_id() != document_id
+            || state.app.display_epoch() != epoch
+            || state.app.edit_revision() != edit_revision
+            || (state.app.mode() == Mode::Insert) != insert
+        {
+            state.pdf.depart(document_id);
+        }
         // Same-activation replacement already retired the old display. Do
         // not clear the document and resources prepared for the next frame.
         if stopped || state.app.display_epoch() != epoch {

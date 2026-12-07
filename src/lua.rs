@@ -68,6 +68,7 @@ pub trait Host {
         false
     }
     fn scroll_to_line(&self, view: u64, line: i64) -> Result<(), String>;
+    fn toggle_markdown_view(&self, view: u64) -> Result<(), String>;
     fn open_vcs_diff(
         &self,
         view: u64,
