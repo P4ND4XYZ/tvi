@@ -56,7 +56,7 @@ impl Layout<'static> {
         let starts = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(byte, _)| byte + 1))
             .collect::<Vec<_>>();
-        let mut layout = Self::empty_pdf();
+        let mut layout = Self::empty();
         let mut cursor = Vec::new();
         #[cfg(test)]
         {

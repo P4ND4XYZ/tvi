@@ -15,13 +15,11 @@ struct TestHost {
     raw_markdown: Cell<bool>,
     refuse_markdown_toggle: Cell<bool>,
     notices: Cell<usize>,
-    zooms: RefCell<Vec<f64>>,
-    horizontal_moves: RefCell<Vec<i64>>,
 }
 
 impl TestHost {
-    fn shows(&self, kind: DocumentKind) {
-        self.document.set(Some(DocumentInfo { epoch: 1, kind }));
+    fn shows(&self) {
+        self.document.set(Some(DocumentInfo { epoch: 1 }));
     }
 }
 
@@ -68,9 +66,9 @@ impl Host for TestHost {
         }
     }
 
-    fn open_file(&self, view: u64, path: &Path) -> Result<FileOpen, String> {
+    fn open_file(&self, view: u64, path: &Path) -> Result<(), String> {
         self.opened_files.borrow_mut().push((view, path.to_owned()));
-        Ok(FileOpen::Opened)
+        Ok(())
     }
 
     fn scroll_to_line(&self, view: u64, line: i64) -> Result<(), String> {
@@ -103,20 +101,6 @@ impl Host for TestHost {
 
     fn step_vcs_diff(&self, view: u64, _reverse: bool) -> Result<bool, String> {
         self.document(view).map(|_| false)
-    }
-
-    fn pdf_zoom(&self, _view: u64) -> Result<f64, String> {
-        Ok(1.0)
-    }
-
-    fn set_pdf_zoom(&self, _view: u64, scale: f64) -> Result<(), String> {
-        self.zooms.borrow_mut().push(scale);
-        Ok(())
-    }
-
-    fn pan_pdf_x(&self, _view: u64, columns: i64) -> Result<(), String> {
-        self.horizontal_moves.borrow_mut().push(columns);
-        Ok(())
     }
 
     fn open_float(&self, view: u64, options: FloatOptions) -> Result<u64, String> {
@@ -172,11 +156,11 @@ fn command_add_rejects_invalid_arguments_without_registering() -> mlua::Result<(
         assert(not pcall(add, "Test", {}))
         assert(not pcall(add, "Test", callback, false))
         assert(not pcall(add, "Test", callback, {}, nil))
-        for _, types in ipairs({"md", {"markdown"}, {".pdf"}, {"normal"}, {42},
-                {kind = "md"}, {[0] = "pdf"}, {[1] = "md", [3] = "pdf"}}) do
+        for _, types in ipairs({"md", {"markdown"}, {".txt"}, {"normal"}, {42},
+                {kind = "md"}, {[0] = "md"}, {[1] = "md", [3] = "md"}}) do
             assert(not pcall(add, "Test", callback, {document_types = types}))
         end
-        assert(select("#", add("Test", callback, {document_types = {"md", "pdf"}})) == 0)
+        assert(select("#", add("Test", callback, {document_types = {"md"}})) == 0)
     "##,
         )
         .exec()
@@ -290,7 +274,7 @@ fn local_listener_stops_callbacks_in_the_same_poll_after_close()
 #[test]
 fn scroll_to_line_accepts_only_lua_integers_and_returns_nothing() -> mlua::Result<()> {
     let host = Rc::new(TestHost::default());
-    host.shows(DocumentKind::Markdown);
+    host.shows();
     let runtime = Runtime::new(host.clone());
     runtime.install_api()?;
     runtime.lua.load(r##"
@@ -327,21 +311,21 @@ fn scroll_to_line_accepts_only_lua_integers_and_returns_nothing() -> mlua::Resul
 }
 
 #[test]
-fn view_returns_only_the_displayed_formats_document_methods() -> mlua::Result<()> {
+fn view_returns_a_markdown_handle_or_nil() -> mlua::Result<()> {
     let host = Rc::new(TestHost::default());
     let runtime = Runtime::new(host.clone());
     runtime.install_api()?;
     runtime.lua.load(r##"
         view = tvi.ui.current_view()
         assert(type(view.open_file) == "function" and type(view.open_float) == "function")
-        for _, name in ipairs({"path", "project_root", "links", "resolve_link", "scroll_to_line", "zoom", "set_zoom", "pan_x"}) do
+        for _, name in ipairs({"path", "project_root", "links", "resolve_link", "scroll_to_line"}) do
             assert(view[name] == nil, name)
         end
         local doc = view:document()
         assert(doc == nil and select("#", view:document()) == 1)
     "##).exec()?;
 
-    host.shows(DocumentKind::Markdown);
+    host.shows();
     runtime
         .lua
         .load(
@@ -350,22 +334,6 @@ fn view_returns_only_the_displayed_formats_document_methods() -> mlua::Result<()
         assert(type(md) == "userdata" and md:type() == "md")
         assert(select("#", view:document()) == 1)
         assert(md:path() and md:project_root() and #md:links() == 0 and md:resolve_link(1))
-        assert(md.zoom == nil and md.set_zoom == nil and md.pan_x == nil)
-    "##,
-        )
-        .exec()?;
-
-    host.shows(DocumentKind::Pdf);
-    runtime
-        .lua
-        .load(
-            r##"
-        local pdf = view:document()
-        assert(type(pdf) == "userdata" and pdf:type() == "pdf")
-        assert(pdf:path() and pdf:project_root())
-        assert(pdf.links == nil and pdf.resolve_link == nil and pdf.scroll_to_line == nil)
-        assert(pdf.open_vcs_diff == nil and pdf.close_vcs_diff == nil)
-        assert(pdf.next_diff == nil and pdf.prev_diff == nil)
     "##,
         )
         .exec()?;
@@ -375,7 +343,7 @@ fn view_returns_only_the_displayed_formats_document_methods() -> mlua::Result<()
 #[test]
 fn markdown_toggle_has_exact_results_and_checks_arguments_and_handle() -> mlua::Result<()> {
     let host = Rc::new(TestHost::default());
-    host.shows(DocumentKind::Markdown);
+    host.shows();
     let runtime = Runtime::new(host.clone());
     runtime.install_api()?;
     runtime
@@ -417,67 +385,13 @@ fn markdown_toggle_has_exact_results_and_checks_arguments_and_handle() -> mlua::
         )
         .exec()?;
     assert!(!host.raw_markdown.get());
-    host.shows(DocumentKind::Pdf);
+    host.document.set(Some(DocumentInfo { epoch: 2 }));
     runtime.lua.load(r#"
-        local pdf = tvi.ui.current_view():document()
-        assert(pdf:type() == "pdf")
-        assert(pdf.toggle_markdown_view == nil)
+        assert(tvi.ui.current_view():document():type() == "md")
         local result = table.pack(doc:toggle_markdown_view())
         assert(result.n == 2 and result[1] == false and result[2] == "document is no longer displayed")
     "#).exec()?;
     assert_eq!(host.notices.get(), 0);
-    Ok(())
-}
-
-#[test]
-fn pdf_zoom_and_pan_validate_lua_values_and_reject_expired_handles() -> mlua::Result<()> {
-    let host = Rc::new(TestHost::default());
-    host.shows(DocumentKind::Pdf);
-    let runtime = Runtime::new(host.clone());
-    runtime.install_api()?;
-    runtime
-        .lua
-        .load(
-            r"
-        doc = tvi.ui.current_view():document()
-        assert(doc:zoom() == 1.0)
-        for _, invalid in ipairs({0, -1, 1/0, -1/0, 0/0, '2.0', true, {}}) do
-            local ok, err = doc:set_zoom(invalid)
-            assert(ok == false and type(err) == 'string')
-        end
-        local ok, err = doc:set_zoom()
-        assert(ok == false and type(err) == 'string')
-        for _, scale in ipairs({2, 0.625, 1.0}) do
-            local result = table.pack(doc:set_zoom(scale))
-            assert(result.n == 2 and result[1] == true and result[2] == nil)
-        end
-        for _, invalid in ipairs({1.0, 1.5, '2', true, {}}) do
-            assert(not pcall(doc.pan_x, doc, invalid))
-        end
-        assert(not pcall(doc.pan_x, doc))
-        for _, columns in ipairs({0, math.mininteger, math.maxinteger}) do
-            assert(select('#', doc:pan_x(columns)) == 0)
-        end
-    ",
-        )
-        .exec()?;
-
-    for kind in [DocumentKind::Pdf, DocumentKind::Markdown] {
-        host.document.set(Some(DocumentInfo { epoch: 2, kind }));
-        runtime
-            .lua
-            .load(
-                r"
-            assert(not pcall(doc.zoom, doc))
-            local ok, err = doc:set_zoom(1.5)
-            assert(ok == false and err == 'document is no longer displayed')
-            assert(not pcall(doc.pan_x, doc, 1))
-        ",
-            )
-            .exec()?;
-    }
-    assert_eq!(*host.zooms.borrow(), [2.0, 0.625, 1.0]);
-    assert_eq!(*host.horizontal_moves.borrow(), [0, i64::MIN, i64::MAX]);
     Ok(())
 }
 
@@ -716,7 +630,7 @@ fn config_relative_module_can_register_a_mapping_that_uses_a_captured_view()
         "#,
     )?;
     let host = Rc::new(TestHost::default());
-    host.shows(DocumentKind::Markdown);
+    host.shows();
     let (runtime, diagnostic) = Runtime::load_from(host.clone(), Some(init));
     assert_eq!(diagnostic, None);
     host.view.set(17);

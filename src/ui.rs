@@ -219,11 +219,7 @@ pub(crate) fn draw_with_images(
         highlight(frame, app, work, layout, scheme);
         highlight_visual(frame, app, work, layout);
         if images_match && !float_active {
-            let center = app
-                .document()
-                .as_pdf()
-                .map_or(0.5, crate::app::PdfDocument::center_x);
-            layout.draw_images_at(frame, work, app.top_row(), center, overlay_area);
+            layout.draw_images_at(frame, work, app.top_row(), overlay_area);
         }
     }
     draw_status(frame, app, body, layout.rows().len(), app.top_row(), scheme);
@@ -340,16 +336,7 @@ fn status_line(app: &App, len: usize, top: usize) -> String {
         Mode::Search(_) => "SEARCH",
     };
     let row = if len == 0 { 0 } else { top + 1 };
-    let mut text = if let Some(pdf) = app.document().as_pdf() {
-        let page = pdf.page();
-        format!(
-            "{mode}  PDF {}/{}  {row}/{len}",
-            page.index + 1,
-            page.source.count
-        )
-    } else {
-        format!("{mode}  {row}/{len}")
-    };
+    let mut text = format!("{mode}  {row}/{len}");
     if app.markdown_dirty() {
         text.push_str("  [+]");
     }
@@ -435,7 +422,6 @@ const HELP: &str = "Help (Esc to close)\n\
     i/a  Insert before/after   I/A  Insert at source line start/end\n\
     o/O  Open source line below/above   Esc  Return to Markdown\n\
     x  Delete source character/selection   u  Undo an edit\n\
-    PDF: j/↓ k/↑  Scroll line down/up\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\
     n/N  Next/reverse match   :noh / :nohlsearch Hide highlights\n\

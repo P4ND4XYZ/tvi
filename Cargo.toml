@@ -31,15 +31,6 @@ libc = "0.2"
 signal-hook = { version = "0.3.18", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-pdf-extract = "0.12.1"
-windows = { version = "0.62", features = [
-    "Data_Pdf",
-    "Foundation",
-    "Graphics_Imaging",
-    "Storage_Streams",
-    "UI",
-    "Win32_System_WinRT",
-] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -50,9 +41,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
-
-[target.'cfg(windows)'.dev-dependencies]
-base64 = "0.23"
 
 [lints.rust]
 unsafe_code = "deny"

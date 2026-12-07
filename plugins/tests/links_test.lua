@@ -1,15 +1,13 @@
 local links = require("plugins.links")
 
-local function open_picker(candidates, kind)
+local function open_picker(candidates)
   local view, doc, float = {}, {}, {}
   local picker = { current_view = view }
   local on_key
 
   function view:document() return picker.document or doc end
-  function doc:type() return kind or "md" end
-  if kind ~= "pdf" then
-    function doc:links() return candidates end
-  end
+  function doc:type() return "md" end
+  function doc:links() return candidates end
 
   function doc:resolve_link(id)
     if picker.resolve_error then
@@ -23,7 +21,7 @@ local function open_picker(candidates, kind)
       return false, picker.open_error
     end
     picker.opened_file = path
-    return true
+    return true, nil
   end
 
   function view:open_float(opts)
@@ -105,7 +103,4 @@ return function()
   opens_the_filtered_link_in_the_original_view()
   leaves_the_picker_open_if_a_link_cannot_be_resolved()
   moves_selection_with_control_n_and_control_p()
-  local picker = open_picker(nil, "pdf")
-  picker:press("Enter")
-  assert(not picker.opened_file, "the picker must not query links on a PDF document")
 end

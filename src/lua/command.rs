@@ -5,7 +5,7 @@ use std::{
 
 use mlua::{Error, Function, Lua, MultiValue, RegistryKey, Table, Value};
 
-use super::{DocumentKind, Runtime, State, live_state, log_failure, lua_diagnostic};
+use super::{Runtime, State, live_state, log_failure, lua_diagnostic};
 use crate::app::is_builtin_command;
 
 #[derive(Default)]
@@ -13,7 +13,7 @@ pub(super) struct Commands(HashMap<String, Command>);
 
 struct Command {
     callback: RegistryKey,
-    document_types: Option<Vec<DocumentKind>>,
+    applies_to_markdown: bool,
 }
 
 pub(super) fn install(lua: &Lua, tvi: &Table, state: Weak<State>) -> mlua::Result<()> {
@@ -40,9 +40,9 @@ pub(super) fn install(lua: &Lua, tvi: &Table, state: Weak<State>) -> mlua::Resul
             let Some(Value::Function(callback)) = args.pop_front() else {
                 return Err(Error::runtime("command callback must be a function"));
             };
-            let types = match args.pop_front() {
-                None | Some(Value::Nil) => None,
-                Some(Value::Table(opts)) => document_types(&opts)?,
+            let applies_to_markdown = match args.pop_front() {
+                None | Some(Value::Nil) => true,
+                Some(Value::Table(opts)) => applies_to_markdown(&opts)?,
                 _ => return Err(Error::runtime("command options must be a table")),
             };
             if !args.is_empty() {
@@ -58,7 +58,7 @@ pub(super) fn install(lua: &Lua, tvi: &Table, state: Weak<State>) -> mlua::Resul
                 Entry::Vacant(entry) => {
                     entry.insert(Command {
                         callback: lua.create_registry_value(callback)?,
-                        document_types: types,
+                        applies_to_markdown,
                     });
                     Ok(())
                 }
@@ -68,15 +68,15 @@ pub(super) fn install(lua: &Lua, tvi: &Table, state: Weak<State>) -> mlua::Resul
     tvi.set("command", commands)
 }
 
-fn document_types(opts: &Table) -> mlua::Result<Option<Vec<DocumentKind>>> {
-    let array_error = || Error::runtime("document_types must be an array of 'md' or 'pdf'");
+fn applies_to_markdown(opts: &Table) -> mlua::Result<bool> {
+    let array_error = || Error::runtime("document_types must be an array of 'md'");
     let types = match opts.raw_get("document_types")? {
-        Value::Nil => return Ok(None),
+        Value::Nil => return Ok(true),
         Value::Table(types) => types,
         _ => return Err(array_error()),
     };
     let len = types.raw_len();
-    let mut kinds = Vec::new();
+    let mut count = 0;
     for pair in types.pairs::<Value, Value>() {
         let (index, value) = pair?;
         if !matches!(index, Value::Integer(index) if index > 0 && usize::try_from(index).is_ok_and(|i| i <= len))
@@ -86,36 +86,34 @@ fn document_types(opts: &Table) -> mlua::Result<Option<Vec<DocumentKind>>> {
         let Value::String(value) = value else {
             return Err(array_error());
         };
-        kinds.push(match &*value.to_str()? {
-            "md" => DocumentKind::Markdown,
-            "pdf" => DocumentKind::Pdf,
-            _ => return Err(array_error()),
-        });
+        if &*value.to_str()? != "md" {
+            return Err(array_error());
+        }
+        count += 1;
     }
-    if kinds.len() != len {
+    if count != len {
         return Err(array_error());
     }
-    Ok(Some(kinds))
+    Ok(count != 0)
 }
 
 impl Runtime {
     /// Return false if no registered command applies to this input and document.
-    pub(crate) fn run_command(&self, name: &str, kind: DocumentKind) -> Result<bool, String> {
-        self.call_command(name, kind).map_err(|error| {
+    pub(crate) fn run_command(&self, name: &str) -> Result<bool, String> {
+        self.call_command(name).map_err(|error| {
             log_failure("command", "continue", &error, None);
             lua_diagnostic(&error, None)
         })
     }
 
-    fn call_command(&self, name: &str, kind: DocumentKind) -> mlua::Result<bool> {
+    fn call_command(&self, name: &str) -> mlua::Result<bool> {
         let callback = {
             let commands = self.state.commands.borrow();
-            let Some(command) = commands.0.get(name).filter(|command| {
-                command
-                    .document_types
-                    .as_ref()
-                    .is_none_or(|types| types.contains(&kind))
-            }) else {
+            let Some(command) = commands
+                .0
+                .get(name)
+                .filter(|command| command.applies_to_markdown)
+            else {
                 return Ok(false);
             };
             self.lua.registry_value::<Function>(&command.callback)?

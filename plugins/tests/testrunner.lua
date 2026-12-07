@@ -3,7 +3,6 @@ local suites = {
   "plugins.tests.files_test",
   "plugins.tests.dracula_test",
   "plugins.tests.follow_test",
-  "plugins.tests.pdf_zoom_test",
   "plugins.tests.pi_test",
 }
 

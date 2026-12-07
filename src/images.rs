@@ -26,13 +26,6 @@ impl Default for Budget {
 }
 
 impl Budget {
-    pub(crate) fn png(&self, bytes: &[u8]) -> Option<DynamicImage> {
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return None;
-        }
-        decode_bytes(bytes, ImageFormat::Png, self.0).ok()
-    }
-
     pub(crate) fn remaining_rgba_bytes(&self) -> usize {
         // The document limit is small, but keep the conversion itself overflow-safe.
         usize::try_from(self.0).unwrap_or(usize::MAX)

@@ -311,7 +311,7 @@ impl Input {
         if let Some(console) = &mut self.console {
             return console.confirmed_cell_size();
         }
-        CellSizeStatus::Ready // The geometry check reports unsupported Kitty/platform.
+        CellSizeStatus::Ready
     }
 
     fn enable_paste(&mut self) -> io::Result<()> {
@@ -335,16 +335,6 @@ impl Input {
         {
             false
         }
-    }
-
-    // PDF startup only consumes its cancellation keys.
-    pub fn poll_key(&mut self) -> io::Result<Option<crossterm::event::KeyEvent>> {
-        Ok(
-            match self.read_input(InputRead::Wait(Duration::from_millis(100)))? {
-                BufferedInput::Event(Event::Key(key)) => Some(key),
-                _ => None,
-            },
-        )
     }
 
     pub(crate) fn read_input(&mut self, request: InputRead) -> io::Result<BufferedInput> {

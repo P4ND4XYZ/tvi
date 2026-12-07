@@ -16,15 +16,14 @@ use crate::{
     app::{Action, App, CommandRequest, Direction, Document, MarkdownPosition, Mode, ViewRows},
     files,
     logging::{self, Level},
-    lua::{DocumentInfo, DocumentKind, FileOpen, Host, LuaLink, Runtime, VcsDiffCallback},
+    lua::{DocumentInfo, Host, LuaLink, Runtime, VcsDiffCallback},
     markdown::{MarkdownRenderer, SourceSpan, tui_markdown::TuiMarkdown},
-    pdf::{self as pdf_format, Failure as PdfFailure},
     terminal::{self, BufferedInput, CellSizeStatus, ImageMode, InputRead, Screen},
     ui::{
         self,
         float::{FloatOptions, Floats},
         input::{Input, InputAction, is_escape, plugin_key},
-        layout::{Layout, PdfGeometry},
+        layout::Layout,
     },
 };
 
@@ -39,7 +38,6 @@ mod clipboard;
 mod diff_view;
 mod edit_files;
 mod mermaid;
-mod pdf;
 mod vcs_diff;
 mod watch;
 
@@ -65,9 +63,6 @@ struct Session {
     drawn_cursor: Option<DrawnCursor>,
     editor_top: usize,
     edit_files: edit_files::EditFiles,
-    pdf: pdf::Jobs,
-    pdf_geometry: Result<PdfGeometry, PdfFailure>,
-    pdf_normal_height: u16,
 }
 
 struct DrawnCursor {
@@ -125,9 +120,6 @@ impl Session {
             drawn_cursor: None,
             editor_top: 0,
             edit_files: edit_files::EditFiles::default(),
-            pdf: pdf::Jobs::default(),
-            pdf_geometry: pdf::geometry(80, image_mode),
-            pdf_normal_height: 24,
         }
     }
 
@@ -164,53 +156,10 @@ impl Session {
             }
             return;
         }
-        if self.app.document().as_pdf().is_some() && !self.app.help_open() {
-            match (self.app.mode(), action) {
-                (Mode::Search(direction), Action::Submit) => {
-                    let input = self.app.finish_search_input();
-                    self.pdf.start_search(&mut self.app, input, direction);
-                    // The origin was the prompt viewport, but the jump uses the
-                    // normal body height, even if results arrive before redraw.
-                    self.app.reflow(rows, usize::from(self.pdf_normal_height));
-                    return;
-                }
-                (Mode::Normal, Action::RepeatSearch { reverse }) => {
-                    self.pdf
-                        .repeat_search(&mut self.app, self.pdf_geometry, reverse);
-                    return;
-                }
-                (
-                    Mode::Normal,
-                    Action::Move(_)
-                    | Action::StartSearch(_)
-                    | Action::StartCommand
-                    | Action::JumpBack
-                    | Action::Help
-                    | Action::Cancel,
-                ) => {
-                    self.pdf.cancel_search(&mut self.app);
-                }
-                _ => {}
-            }
-        }
-        if action == Action::JumpBack && self.body_uninterrupted() && self.pdf.restore(&self.app) {
-            return;
-        }
-        if let Action::Move(motion) = action
-            && self.pdf.move_pdf(&mut self.app, motion, self.pdf_geometry)
-        {
-            return;
-        }
         let epoch = self.app.display_epoch();
         let revision = self.app.edit_revision();
         let mode = self.app.mode();
-        let was_dirty = self.app.markdown_dirty();
         self.app.apply(action, rows, text);
-        if !was_dirty && self.app.markdown_dirty() {
-            // A navigation queued while clean must not publish after an edit,
-            // even if the user later saves or undoes it before the worker returns.
-            self.pdf.depart(self.app.document_id());
-        }
         if self.app.edit_revision() != revision {
             // Closing a comparison can leave a managed ordinary frame. It
             // and any pending layout work still refer to the previous text.
@@ -228,9 +177,9 @@ impl Session {
         }
     }
 
-    fn submit_command(&mut self) -> Option<(String, DocumentKind)> {
+    fn submit_command(&mut self) -> Option<String> {
         match self.app.submit_command()? {
-            CommandRequest::Lua(input) => Some((input, self.document_kind())),
+            CommandRequest::Lua(input) => Some(input),
             CommandRequest::File(command) => {
                 self.run_builtin_file_command(command);
                 None
@@ -264,7 +213,6 @@ impl Session {
             Mode::Insert => {}
             _ => return false,
         }
-        let was_dirty = self.app.markdown_dirty();
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
             let action = match ch {
@@ -278,9 +226,6 @@ impl Session {
             };
             // Paste is source-only text, never a confirmation or a sequence of commands.
             self.app.apply(action, rows, "");
-        }
-        if !was_dirty && self.app.markdown_dirty() {
-            self.pdf.depart(self.app.document_id());
         }
         true
     }
@@ -373,9 +318,6 @@ impl Session {
     }
 
     fn toggle_markdown_view(&mut self) -> Result<(), String> {
-        if self.app.document().markdown().is_none() {
-            return Err("No Markdown document is displayed.".into());
-        }
         if !self.body_uninterrupted() {
             return Err("Markdown view can only be toggled in the normal body view.".into());
         }
@@ -592,28 +534,6 @@ impl Session {
         }
     }
 
-    fn sync_pdf_layout(
-        &mut self,
-        size: Size,
-        mode: ImageMode,
-        active: &mut Option<pdf::PlacedPage>,
-        retired: &mut Vec<u32>,
-    ) {
-        self.pdf_geometry = pdf::geometry(size.width, mode);
-        self.pdf_normal_height = pdf::normal_body_height(size);
-        let latest = self.pdf.placed(&self.app);
-        if active
-            .as_ref()
-            .zip(latest.as_ref())
-            .is_some_and(|(old, new)| Rc::ptr_eq(old, new))
-        {
-            return;
-        }
-        if let Some(old) = std::mem::replace(active, latest) {
-            retired.extend(old.transmitted_ids());
-        }
-    }
-
     fn show_display_notice(&mut self, markdown: Option<&mermaid::PreparedDisplay>) {
         if self.app.mode() == Mode::Normal && self.app.notice().is_none() {
             if let Some(markdown) = markdown {
@@ -632,19 +552,10 @@ impl Session {
             && !self.edit_files.modal()
     }
 
-    fn document_kind(&self) -> DocumentKind {
-        if self.app.document().as_pdf().is_some() {
-            DocumentKind::Pdf
-        } else {
-            DocumentKind::Markdown
-        }
-    }
-
     fn restore_after_init_error(&mut self, error: &str) {
         self.close_vcs_diff();
         self.clear_markdown();
         self.source_scroll = None;
-        self.pdf.reset();
         self.app.reset_to_initial_document();
         self.floats = Floats::default();
         self.show_lua_error(error);
@@ -794,7 +705,6 @@ impl Host for RefCell<Session> {
         let session = self.borrow();
         Ok(Some(DocumentInfo {
             epoch: session.app.display_epoch(),
-            kind: session.document_kind(),
         }))
     }
 
@@ -867,44 +777,7 @@ impl Host for RefCell<Session> {
         })
     }
 
-    fn supports_pdf(&self) -> bool {
-        self.borrow().pdf_geometry.is_ok()
-    }
-
-    fn pdf_zoom(&self, view: u64) -> Result<f64, String> {
-        validate_view(view)?;
-        let session = self.borrow();
-        session
-            .app
-            .document()
-            .as_pdf()
-            .map(crate::app::PdfDocument::scale)
-            .ok_or_else(|| "no PDF document is displayed".into())
-    }
-
-    fn set_pdf_zoom(&self, view: u64, scale: f64) -> Result<(), String> {
-        validate_view(view)?;
-        let Session {
-            app,
-            pdf,
-            pdf_geometry,
-            ..
-        } = &mut *self.borrow_mut();
-        pdf.set_zoom(app, *pdf_geometry, scale)
-    }
-
-    fn pan_pdf_x(&self, view: u64, columns: i64) -> Result<(), String> {
-        validate_view(view)?;
-        let Session {
-            app,
-            pdf,
-            pdf_geometry,
-            ..
-        } = &mut *self.borrow_mut();
-        pdf.pan_x(app, *pdf_geometry, columns)
-    }
-
-    fn open_file(&self, view: u64, path: &Path) -> Result<FileOpen, String> {
+    fn open_file(&self, view: u64, path: &Path) -> Result<(), String> {
         validate_view(view)?;
         let mut session = self.borrow_mut();
         session.app.check_document_departure()?;
@@ -912,18 +785,6 @@ impl Host for RefCell<Session> {
         if !path.is_absolute() {
             log_document_failure(path, "open_file", "path", "relative_path", None);
             return Err("file path must be an absolute path".into());
-        }
-        if pdf_format::is_pdf(path) {
-            if let Err(failure) = session.pdf_geometry {
-                pdf::log_open_failure(path, "open_file", failure);
-                return Err(failure.message.into());
-            }
-            let Session {
-                pdf, app, floats, ..
-            } = &mut *session;
-            pdf.cancel_search(app);
-            pdf.open(app, path, floats.active());
-            return Ok(FileOpen::Pending);
         }
         require_regular_file(path).map_err(|error| {
             log_document_failure(
@@ -943,12 +804,10 @@ impl Host for RefCell<Session> {
             }
         })?;
         session.source_scroll = None;
-        let Session { app, pdf, .. } = &mut *session;
-        let id = app.document_id();
-        pdf.cancel_search(app);
-        app.open_document(document);
+        let id = session.app.document_id();
+        session.app.open_document(document);
         session.archive_markdown(id);
-        Ok(FileOpen::Opened)
+        Ok(())
     }
 
     fn scroll_to_line(&self, view: u64, line: i64) -> Result<(), String> {
@@ -1005,12 +864,7 @@ impl Host for RefCell<Session> {
         validate_view(view)?;
         let mut state = self.borrow_mut();
         state.enforce_confirmation()?;
-        let Session {
-            app, floats, pdf, ..
-        } = &mut *state;
-        let float = floats.open(view, options)?;
-        pdf.cancel_search(app);
-        Ok(float)
+        state.floats.open(view, options)
     }
 
     fn update_float(&self, view: u64, float: u64, options: FloatOptions) -> Result<(), String> {
@@ -1030,33 +884,11 @@ fn validate_view(view: u64) -> Result<(), String> {
     }
 }
 
-pub fn start_pdf(path: PathBuf) -> io::Result<()> {
-    if !cfg!(windows) {
-        let failure = PdfFailure::platform();
-        pdf::log_open_failure(&path, "startup", failure);
-        return Err(failure.into());
-    }
-    pdf::Jobs::with_screen(|screen, input, jobs| {
-        if let Some((app, jobs)) = pdf::startup(screen, input, path, jobs)? {
-            run_app(screen, input, app, jobs)
-        } else {
-            Ok(())
-        }
-    })
-}
-
 pub fn run(document: Document) -> io::Result<()> {
-    pdf::Jobs::with_screen(|screen, input, jobs| {
-        run_app(screen, input, App::from_document(document), jobs)
-    })
+    terminal::with_screen(|screen, input| run_app(screen, input, App::from_document(document)))
 }
 
-fn run_app(
-    screen: &mut Screen,
-    terminal_input: &mut terminal::Input,
-    app: App,
-    jobs: pdf::Jobs,
-) -> io::Result<()> {
+fn run_app(screen: &mut Screen, terminal_input: &mut terminal::Input, app: App) -> io::Result<()> {
     let mode = terminal_input.image_mode();
     let size = terminal::check(screen.size(), "size", Some(mode), "exit")?;
     let mut initial = Session::with_app(
@@ -1064,12 +896,7 @@ fn run_app(
         mode,
         (mode != ImageMode::Text).then(crate::mermaid::Mermaid::default),
     );
-    initial.pdf = jobs;
-    initial.pdf_geometry = pdf::geometry(size.width, mode);
-    initial.pdf_normal_height = pdf::normal_body_height(size);
-    if initial.app.document().as_pdf().is_none() {
-        drop(initial.display());
-    }
+    drop(initial.display());
     let session = Rc::new(RefCell::new(initial));
     if terminal_input.exit_requested() {
         return Ok(());
@@ -1125,7 +952,6 @@ fn run_document(
         edit_revision,
         view_revision,
         insert,
-        markdown,
         formatted,
         wants_mermaid,
         comparison,
@@ -1133,8 +959,7 @@ fn run_document(
     ) = {
         let mut state = session.borrow_mut();
         let insert = state.app.mode() == Mode::Insert;
-        let markdown = state.app.document().as_pdf().is_none() && !insert;
-        let formatted = markdown && !state.app.showing_markdown_source();
+        let formatted = !insert && !state.app.showing_markdown_source();
         let wants_mermaid = formatted && state.display().watches_mermaid_viewport();
         (
             state.app.document_id(),
@@ -1142,7 +967,6 @@ fn run_document(
             state.app.edit_revision(),
             state.markdown_view_revision,
             insert,
-            markdown,
             formatted,
             wants_mermaid,
             state.app.comparison().cloned(),
@@ -1175,8 +999,7 @@ fn run_document(
     // until the actual frame (possibly autoresized) has checked the handoff.
     let prepared = OnceCell::new();
     let mut markdown_layout: Option<Rc<Layout<'static>>> = None;
-    let mut pdf_layout: Option<pdf::PlacedPage> = None;
-    let blank = Layout::empty_pdf();
+    let blank = Layout::empty();
     let mut updates = None;
     let departed = |state: &Session| {
         state.app.should_quit()
@@ -1202,7 +1025,6 @@ fn run_document(
         }
         let mode = terminal_input.image_mode();
         let mut drawn_size = Size::default();
-        let mut more_tiles = false;
         let mut confirmation_drawn = false;
         draw_frame(screen, mode, |frame, retired| {
             let area = frame.area();
@@ -1235,14 +1057,14 @@ fn run_document(
             });
             if width != area.width
                 || image_mode != mode
-                || (markdown_layout.is_none() && markdown && owned.is_none())
+                || (markdown_layout.is_none() && !insert && owned.is_none())
             {
                 width = area.width;
                 image_mode = mode;
                 if let Some(layout) = &markdown_layout {
                     retired.extend(layout.transmitted_ids());
                 }
-                if markdown && owned.is_none() {
+                if !insert && owned.is_none() {
                     markdown_layout = session
                         .markdown_layout(md.map(Rc::as_ref), width, mode)
                         .map(Rc::new);
@@ -1251,15 +1073,10 @@ fn run_document(
             session.drawn_markdown = markdown_layout
                 .as_ref()
                 .map(|layout| (document_id, layout.clone()));
-            session.sync_pdf_layout(drawn_size, mode, &mut pdf_layout, retired);
             let layout = owned
                 .as_ref()
                 .map(|owned| &owned.layout)
                 .or(markdown_layout.as_deref())
-                .or_else(|| {
-                    session.pdf_geometry.ok()?;
-                    pdf_layout.as_deref()
-                })
                 .unwrap_or(&blank);
             let image_fit = owned.as_ref().is_none_or(|owned| {
                 observe_terminal_size(terminal_input, previous_size, drawn_size);
@@ -1276,20 +1093,6 @@ fn run_document(
                 session.show_display_notice(md.map(Rc::as_ref));
                 session.draw(frame, layout, runtime);
             }
-            let body = ui::body_area(area, session.app.mode());
-            more_tiles = !session.app.help_open()
-                && session.floats.active().is_none()
-                && !session.edit_files.modal()
-                && layout.pdf_transfer_pending_with_overlay(
-                    body,
-                    session.app.top_row(),
-                    session
-                        .app
-                        .document()
-                        .as_pdf()
-                        .map_or(0.5, crate::app::PdfDocument::center_x),
-                    runtime.overlay().map(|overlay| overlay.area(body)),
-                );
         })?;
         if terminal_input.exit_requested() {
             return Ok(());
@@ -1320,16 +1123,13 @@ fn run_document(
             .as_ref()
             .map(|owned| &owned.layout)
             .or(markdown_layout.as_deref())
-            .or(pdf_layout
-                .as_deref()
-                .filter(|_| session.borrow().pdf_geometry.is_ok()))
             .unwrap_or(&blank);
         let search_text = layout.body_search_text();
         loop {
             if terminal_input.exit_requested() {
                 return Ok(());
             }
-            let timeout = Duration::from_millis(if more_tiles { 8 } else { 100 });
+            let timeout = Duration::from_millis(100);
             let (event, fresh) =
                 keys.next_event(session, confirmation_drawn, timeout, |request| {
                     terminal_input.read_input(request)
@@ -1381,14 +1181,6 @@ fn run_document(
             if mermaid_stale(terminal_input, previous_size.width) {
                 return Ok(());
             }
-            let pdf_redraw = !resized && {
-                let cell_size = if session.borrow().pdf.needs_cell_size_check() {
-                    terminal_input.confirmed_cell_size()
-                } else {
-                    CellSizeStatus::Ready
-                };
-                poll_pdf_with_cell_size(session, runtime, cell_size)
-            };
             let mut resized_after_watch = resized;
             let (reload_redraw, installed) = poll_markdown_handoff(
                 &mut session.borrow_mut(),
@@ -1440,9 +1232,7 @@ fn run_document(
                 || reload_redraw
                 || net_redraw
                 || process_redraw
-                || pdf_redraw
                 || resized_after_watch
-                || more_tiles
                 || session.borrow().app.comparison_move_pending()
             {
                 break;
@@ -1453,7 +1243,6 @@ fn run_document(
         terminal::delete_images(
             markdown_layout
                 .as_deref()
-                .or(pdf_layout.as_deref())
                 .into_iter()
                 .flat_map(Layout::transmitted_ids),
         ),
@@ -1476,14 +1265,6 @@ fn run_document(
     let mut state = session.borrow_mut();
     let stopped = terminal_input.exit_requested() || result.is_err() || state.app.should_quit();
     if stopped || departed(&state) {
-        if stopped
-            || state.app.document_id() != document_id
-            || state.app.display_epoch() != epoch
-            || state.app.edit_revision() != edit_revision
-            || (state.app.mode() == Mode::Insert) != insert
-        {
-            state.pdf.depart(document_id);
-        }
         // Same-activation replacement already retired the old display. Do
         // not clear the document and resources prepared for the next frame.
         if stopped || state.app.display_epoch() != epoch {
@@ -1606,51 +1387,6 @@ fn draw_frame(
         Some(mode),
         "exit",
     ))
-}
-
-#[cfg(test)]
-fn poll_pdf(session: &RefCell<Session>, runtime: &Runtime) -> bool {
-    poll_pdf_with_cell_size(session, runtime, CellSizeStatus::Ready)
-}
-
-fn poll_pdf_with_cell_size(
-    session: &RefCell<Session>,
-    runtime: &Runtime,
-    cell_size: CellSizeStatus,
-) -> bool {
-    let update = {
-        let mut state = session.borrow_mut();
-        if state.app.markdown_dirty() || state.edit_files.modal() {
-            let id = state.app.document_id();
-            state.pdf.depart(id);
-            return false;
-        }
-        let Session {
-            pdf,
-            app,
-            floats,
-            pdf_geometry,
-            pdf_normal_height,
-            ..
-        } = &mut *state;
-        let id = app.document_id();
-        let update = pdf.poll(app, floats, *pdf_geometry, *pdf_normal_height, cell_size);
-        if app.document_id() != id {
-            // Markdown history must re-read images even if a PDF was the only intervening view.
-            state.archive_markdown(id);
-            state.source_scroll = None;
-        }
-        update
-    };
-    if let Some((view, float)) = update.close_float {
-        let closed = session.close_float(view, float);
-        debug_assert!(
-            closed.is_ok(),
-            "only the active float can complete an open request"
-        );
-        runtime.forget_float(float);
-    }
-    update.redraw
 }
 
 fn poll_net(session: &RefCell<Session>, runtime: &Runtime, now: Instant, before: bool) -> bool {
@@ -1795,25 +1531,10 @@ impl InputQueue {
             return true;
         }
 
-        if key.is_some_and(is_escape) {
-            let mut state = session.borrow_mut();
-            if state.body_uninterrupted() && state.pdf.search_pending() {
-                self.input.reset();
-                self.undecided_key = None;
-                state.apply(Action::Cancel, rows, search_text);
-                return true;
-            }
-        }
-
         let dispatch = if let Some(key) = key {
             let app = &session.borrow().app;
-            self.input.dispatch_body(
-                key,
-                app.mode(),
-                app.help_open(),
-                app.document().markdown().is_some(),
-                &runtime.keymap(),
-            )
+            self.input
+                .dispatch_body(key, app.mode(), app.help_open(), &runtime.keymap())
         } else {
             self.input.expire()
         };
@@ -1837,8 +1558,8 @@ impl InputQueue {
                     }
                     state.submit_command()
                 };
-                if let Some((input, kind)) = command {
-                    match runtime.run_command(input.trim(), kind) {
+                if let Some(input) = command {
+                    match runtime.run_command(input.trim()) {
                         Ok(true) => {}
                         Ok(false) => session.borrow_mut().app.unknown_command(),
                         Err(error) => recover_lua_error(session, runtime, &error),
@@ -2388,10 +2109,7 @@ mod tests {
         draw(&mut terminal)?;
         verify(&mut send, "1:3-3:2 @ 1,1");
 
-        assert!(matches!(
-            session.open_file(BODY_VIEW, &empty)?,
-            FileOpen::Opened
-        ));
+        session.open_file(BODY_VIEW, &empty)?;
         assert!(session.cursor_position(BODY_VIEW)?.is_none());
         draw(&mut terminal)?;
         assert!(send(Char('v')));
@@ -3133,17 +2851,34 @@ mod tests {
     #[test]
     fn open_file_failures_leave_the_original_document_and_history() -> Result<(), Box<dyn Error>> {
         let scratch = Scratch::new()?;
-        let invalid = scratch.0.join("invalid.md");
+        let invalid = scratch.0.join("invalid.txt");
         let directory = scratch.0.join("directory.md");
         fs::write(&invalid, [0xff])?;
         fs::create_dir(&directory)?;
         let source = scratch.0.join("source.md");
-        let next = scratch.0.join("next.md");
+        let next = scratch.0.join("next.txt");
         fs::write(&source, "# Source")?;
-        fs::write(&next, "# Next")?;
-        let session = RefCell::new(Session::new(read_document(&source)?));
+        fs::write(&next, "# Next\n\n[Reference](relative.md)")?;
+        let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
         let initial_id = session.borrow().app.document_id();
-        session.open_file(BODY_VIEW, &next)?;
+        let init = scratch.init(&format!(
+            r#"
+            local view = tvi.ui.current_view()
+            local result = table.pack(view:open_file([=[{}]=]))
+            assert(result.n == 2 and result[1] == true and result[2] == nil)
+            local doc = view:document()
+            assert(doc:type() == "md")
+            assert(doc:links()[1].target == "relative.md")
+            result = table.pack(view:open_file([=[{}]=]))
+            assert(result.n == 2 and result[1] == false)
+            assert(result[2]:find("not valid UTF-8", 1, true))
+            assert(doc:type() == "md")
+        "#,
+            next.display(),
+            invalid.display()
+        ))?;
+        let (_runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
         assert_eq!(session.borrow().app.document_path(), next);
         let next_id = session.borrow().app.document_id();
         for (path, expected) in [

@@ -5,15 +5,8 @@ use mlua::{AnyUserData, Error, Lua, MultiValue, Table, UserData, UserDataMethods
 use super::{Host, State, VcsDiffCallback, ViewHandle, live_state};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentKind {
-    Markdown,
-    Pdf,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DocumentInfo {
     pub epoch: u64,
-    pub kind: DocumentKind,
 }
 
 pub(super) fn for_view(lua: &Lua, view: &ViewHandle) -> mlua::Result<Option<AnyUserData>> {
@@ -26,11 +19,7 @@ pub(super) fn for_view(lua: &Lua, view: &ViewHandle) -> mlua::Result<Option<AnyU
         info,
         state: view.state.clone(),
     };
-    match info.kind {
-        DocumentKind::Markdown => lua.create_userdata(MarkdownHandle(handle)),
-        DocumentKind::Pdf => lua.create_userdata(PdfHandle(handle)),
-    }
-    .map(Some)
+    lua.create_userdata(MarkdownHandle(handle)).map(Some)
 }
 
 struct DocumentHandle {
@@ -66,40 +55,31 @@ fn path_result(
     }
 }
 
-fn add_common<T: 'static, M: UserDataMethods<T>>(
-    methods: &mut M,
-    kind: &'static str,
-    handle: fn(&T) -> &DocumentHandle,
-) {
-    methods.add_method("type", move |_, doc, ()| {
-        handle(doc)
-            .with_host(|_, _| Ok(kind))
-            .map_err(Error::runtime)
-    });
-    methods.add_method("path", move |_, doc, ()| {
-        Ok(path_result(
-            handle(doc).with_host(|host, view| host.document_path(view)),
-            "document path is not valid UTF-8",
-        ))
-    });
-    methods.add_method("project_root", move |_, doc, opts: Option<Table>| {
-        let markers = opts
-            .map(|opts| opts.get::<Option<Vec<String>>>("root_markers"))
-            .transpose()?
-            .flatten()
-            .unwrap_or_else(|| vec![".git".into()]);
-        Ok(path_result(
-            handle(doc).with_host(|host, view| host.project_root(view, &markers)),
-            "project root is not valid UTF-8",
-        ))
-    });
-}
-
 struct MarkdownHandle(DocumentHandle);
 
 impl UserData for MarkdownHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        add_common(methods, "md", |doc: &Self| &doc.0);
+        methods.add_method("type", |_, doc, ()| {
+            doc.0.with_host(|_, _| Ok("md")).map_err(Error::runtime)
+        });
+        methods.add_method("path", |_, doc, ()| {
+            Ok(path_result(
+                doc.0.with_host(|host, view| host.document_path(view)),
+                "document path is not valid UTF-8",
+            ))
+        });
+        methods.add_method("project_root", |_, doc, opts: Option<Table>| {
+            let markers = opts
+                .map(|opts| opts.get::<Option<Vec<String>>>("root_markers"))
+                .transpose()?
+                .flatten()
+                .unwrap_or_else(|| vec![".git".into()]);
+            Ok(path_result(
+                doc.0
+                    .with_host(|host, view| host.project_root(view, &markers)),
+                "project root is not valid UTF-8",
+            ))
+        });
         methods.add_method("links", |lua, doc, ()| {
             let links = doc
                 .0
@@ -181,54 +161,5 @@ fn vcs_diff_callback(opts: Value) -> Result<Option<VcsDiffCallback>, String> {
         Value::Nil => Ok(None),
         Value::Function(callback) => Ok(Some(VcsDiffCallback(callback))),
         _ => Err("open_vcs_diff: on_complete must be a function".into()),
-    }
-}
-
-struct PdfHandle(DocumentHandle);
-
-impl UserData for PdfHandle {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        add_common(methods, "pdf", |doc: &Self| &doc.0);
-        methods.add_method("zoom", |_, doc, ()| {
-            doc.0
-                .with_host(|host, view| host.pdf_zoom(view))
-                .map_err(Error::runtime)
-        });
-        methods.add_method("set_zoom", |_, doc, scale: Value| {
-            let scale = match scale {
-                Value::Number(scale) => scale,
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "integers too large for exact conversion exceed the display limits"
-                )]
-                Value::Integer(scale) => scale as f64,
-                _ => {
-                    return Ok((
-                        false,
-                        Some("zoom scale must be a finite positive number".into()),
-                    ));
-                }
-            };
-            if !scale.is_finite() || scale <= 0.0 {
-                return Ok((
-                    false,
-                    Some("zoom scale must be a finite positive number".into()),
-                ));
-            }
-            Ok(
-                match doc.0.with_host(|host, view| host.set_pdf_zoom(view, scale)) {
-                    Ok(()) => (true, None),
-                    Err(error) => (false, Some(error)),
-                },
-            )
-        });
-        methods.add_method("pan_x", |_, doc, columns: Value| {
-            let Value::Integer(columns) = columns else {
-                return Err(Error::runtime("pan_x: columns must be an integer"));
-            };
-            doc.0
-                .with_host(|host, view| host.pan_pdf_x(view, columns))
-                .map_err(Error::runtime)
-        });
     }
 }

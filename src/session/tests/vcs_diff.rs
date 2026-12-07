@@ -112,11 +112,7 @@ impl Harness {
     }
 
     fn lua(&self, command: &str) {
-        assert!(
-            self.runtime
-                .run_command(command, DocumentKind::Markdown)
-                .unwrap()
-        );
+        assert!(self.runtime.run_command(command).unwrap());
     }
 
     fn patch(&self, text: &str) {

@@ -213,45 +213,6 @@ fn bracketed_paste_is_inert_text_in_search_and_command_prompts() {
     }
 }
 
-#[cfg(windows)]
-#[test]
-fn queued_history_to_pdf_cannot_take_a_clean_overwrite_confirmation() {
-    let (dir, path, _) = open("original");
-    let pdf = dir.path().join("history.pdf");
-    let bytes = crate::pdf::fixtures::two_pages();
-    fs::write(&pdf, &bytes).unwrap();
-    let mut worker = crate::pdf::Worker::default();
-    let file = pdf.clone();
-    let page = worker
-        .submit(move |renderer| renderer.open(&file))
-        .unwrap()
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap()
-        .unwrap();
-    let mut h = EditorHarness::with_document(Document::pdf(pdf.clone(), page, 1.0), 82, 12, None);
-    assert!(matches!(
-        h.session.open_file(BODY_VIEW, &path),
-        Ok(FileOpen::Opened)
-    ));
-    h.draw();
-    fs::write(&path, "external").unwrap();
-    command(&mut h, "w");
-    let history = KeyEvent::new(Char('o'), KeyModifiers::CONTROL);
-    assert!(input_step(
-        &mut h,
-        true,
-        &mut VecDeque::from([Event::Key(history)]),
-        None
-    ));
-    assert!(!h.session.borrow().edit_files.ready());
-    assert_eq!(h.session.borrow().app.document_path(), path);
-    assert!(!h.session.borrow().pdf.needs_cell_size_check());
-    assert_eq!(prompt(&h), Some(WRITE_PROMPT));
-    h.press([Enter]);
-    assert_eq!(fs::read_to_string(path).unwrap(), "external");
-    assert_eq!(fs::read(pdf).unwrap(), bytes);
-}
-
 #[test]
 fn stale_confirmation_cannot_read_or_write_another_document() {
     for overwrite in [false, true] {
@@ -457,15 +418,15 @@ fn dirty_history_and_lua_navigation_including_floats_cannot_depart() {
         local initial = view:document():path()
         local next = [=[{}]=]
         local function blocked(path)
-            local ok, err, pending = view:open_file(path)
-            assert(not ok and pending == nil)
+            local result = table.pack(view:open_file(path))
+            assert(result.n == 2 and result[1] == false)
+            local err = result[2]
             assert(err == [=[{LEAVE_NOTICE}]=], tostring(err))
         end
         tvi.keymap.set("normal", "<F3>", function() assert(view:open_file(next)) end)
         tvi.keymap.set("normal", "<F4>", function()
             local doc = view:document()
             blocked(assert(doc:resolve_link(doc:links()[1].id)))
-            blocked(next .. ".pdf")
             local ok, err = doc:open_vcs_diff()
             assert(not ok and err:find("Use :w to save first.", 1, true))
             doc:close_vcs_diff()
@@ -710,34 +671,6 @@ fn empty_file_is_writable() {
         h.session.borrow().app.notice()
     );
     assert!(!h.session.borrow().app.markdown_dirty());
-}
-
-#[cfg(windows)]
-#[test]
-fn pending_pdf_navigation_is_cancelled_by_source_edit_not_replayed_after_save() {
-    let (dir, path, mut h) = open("original");
-    let pdf_path = dir.path().join("manual.pdf");
-    fs::write(&pdf_path, crate::pdf::fixtures::two_pages()).unwrap();
-    h.session.borrow_mut().sync_pdf_layout(
-        Size::new(82, 12),
-        ImageMode::Kitty {
-            cell_width: 2,
-            cell_height: 4,
-        },
-        &mut None,
-        &mut Vec::new(),
-    );
-    assert!(matches!(
-        h.session.open_file(BODY_VIEW, &pdf_path),
-        Ok(FileOpen::Pending)
-    ));
-    assert!(h.session.borrow().pdf.needs_cell_size_check());
-    edit(&mut h);
-    assert!(!h.session.borrow().pdf.needs_cell_size_check());
-    command(&mut h, "w");
-    assert!(!poll_pdf(&h.session, &h.runtime));
-    assert_eq!(h.session.borrow().app.document_path(), path);
-    assert_eq!(fs::read_to_string(path).unwrap(), "éoriginal");
 }
 
 #[test]

@@ -1,37 +1,9 @@
 use std::{ops::Range, sync::Arc};
 
-use crate::pdf::text::Hit;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Forward,
     Backward,
-}
-
-#[derive(Clone, PartialEq)]
-pub(crate) struct PdfSearch {
-    pub query: Arc<str>,
-    pub direction: Direction,
-    pub hits: Arc<[Hit]>,
-    pub selected: usize,
-    pub highlights: bool,
-}
-
-impl PdfSearch {
-    pub(crate) fn current(&self) -> Option<Hit> {
-        self.hits.get(self.selected).copied()
-    }
-
-    pub(crate) fn selection(&self) -> Option<(usize, usize)> {
-        self.current().map(|_| (self.selected + 1, self.hits.len()))
-    }
-
-    pub(crate) fn step(&mut self, reverse: bool) {
-        if !self.hits.is_empty() {
-            self.selected = step_index(self.selected, self.hits.len(), self.direction, reverse);
-            self.highlights = true;
-        }
-    }
 }
 
 fn step_index(index: usize, len: usize, direction: Direction, reverse: bool) -> usize {

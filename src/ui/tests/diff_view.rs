@@ -326,10 +326,7 @@ fn following_a_working_link_saves_the_departure_position_not_the_open_position()
         .ok_or("no working link")?;
     let actual = demo.session.resolve_link(BODY_VIEW, link.id)?;
     assert_eq!(actual, target);
-    assert!(matches!(
-        demo.session.open_file(BODY_VIEW, &actual)?,
-        FileOpen::Opened
-    ));
+    demo.session.open_file(BODY_VIEW, &actual)?;
     demo.paint(&mut terminal)?;
     assert_eq!(
         row(terminal.backend().buffer(), 0..width, 0).trim_end(),
@@ -339,7 +336,7 @@ fn following_a_working_link_saves_the_departure_position_not_the_open_position()
         Some(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
         &demo.session,
         &demo.runtime,
-        &Layout::empty_pdf(),
+        &Layout::empty(),
         "",
     ));
     demo.paint(&mut terminal)?;

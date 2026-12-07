@@ -61,10 +61,10 @@ fn lua_commands_dispatch_once_and_remain_usable_after_callback_errors() -> Resul
         command(invalid, Enter);
         assert_eq!(session.borrow().app.notice(), Some("Unknown command"));
     }
-    assert!(runtime.run_command("CheckZero", DocumentKind::Markdown)?);
+    assert!(runtime.run_command("CheckZero")?);
     command("Run", Enter);
     assert_eq!(session.borrow().app.notice(), None);
-    assert!(runtime.run_command("CheckOnce", DocumentKind::Markdown)?);
+    assert!(runtime.run_command("CheckOnce")?);
 
     command("Broken", Enter);
     assert!(
@@ -76,43 +76,33 @@ fn lua_commands_dispatch_once_and_remain_usable_after_callback_errors() -> Resul
     );
     command("Followup", Enter);
     assert_eq!(session.borrow().app.notice(), None);
-    assert!(runtime.run_command("CheckFinal", DocumentKind::Markdown)?);
+    assert!(runtime.run_command("CheckFinal")?);
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
-fn lua_commands_filter_the_document_displayed_at_execution() -> Result<(), Box<dyn Error>> {
+fn lua_commands_respect_document_types_on_utf8_text() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new()?;
     let init = scratch.init(
         r#"
         local add = tvi.command.add
-        local calls = {Md = 0, Pdf = 0, Any = 0, EmptyOpts = 0, Either = 0, Neither = 0}
+        local calls = {Md = 0, Any = 0, EmptyOpts = 0, Neither = 0}
         local function counter(name)
             return function() calls[name] = calls[name] + 1 end
         end
         add("Md", counter("Md"), {document_types = {"md"}})
-        add("Pdf", counter("Pdf"), {document_types = {"pdf"}})
         add("Any", counter("Any"))
         add("EmptyOpts", counter("EmptyOpts"), {})
-        add("Either", counter("Either"), {document_types = {"md", "pdf"}})
         add("Neither", counter("Neither"), {document_types = {}})
         add("CheckMarkdown", function()
-            assert(calls.Md == 1 and calls.Pdf == 0 and calls.Neither == 0)
-            assert(calls.Any == 1 and calls.EmptyOpts == 1 and calls.Either == 1)
-        end)
-        add("CheckPdf", function()
-            assert(calls.Md == 1 and calls.Pdf == 1 and calls.Neither == 0)
-            assert(calls.Any == 2 and calls.EmptyOpts == 2 and calls.Either == 2)
+            assert(calls.Md == 1 and calls.Neither == 0)
+            assert(calls.Any == 1 and calls.EmptyOpts == 1)
         end)
     "#,
     )?;
-    let session = Rc::new(RefCell::new(Session::new(Document::new(
-        "markdown.pdf".into(),
-        String::new(),
-        "markdown.pdf".into(),
-        Vec::new(),
-    ))));
+    let path = scratch.0.join("notes.txt");
+    fs::write(&path, "# Notes")?;
+    let session = Rc::new(RefCell::new(Session::new(read_document(&path)?)));
     let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
     assert_eq!(diagnostic, None);
     let mut keys = InputQueue::default();
@@ -128,32 +118,10 @@ fn lua_commands_filter_the_document_displayed_at_execution() -> Result<(), Box<d
             "{name}",
         );
     };
-    for (name, allowed) in [("Md", true), ("Pdf", false), ("Neither", false)] {
-        command(name, allowed);
-    }
-    for name in ["Any", "EmptyOpts", "Either"] {
+    for name in ["Md", "Any", "EmptyOpts"] {
         command(name, true);
     }
-    assert!(runtime.run_command("CheckMarkdown", DocumentKind::Markdown)?);
-
-    let path = scratch.0.join("fixture.pdf");
-    fs::write(&path, pdf_format::fixtures::two_pages())?;
-    let mut worker = pdf_format::Worker::default();
-    let page = worker
-        .submit(move |renderer| renderer.open(&path))
-        .map_err(io::Error::from)?
-        .recv_timeout(Duration::from_secs(10))?
-        .map_err(io::Error::from)?;
-    session
-        .borrow_mut()
-        .app
-        .open_document(Document::pdf("pdf.md".into(), page, 1.0));
-    for (name, allowed) in [("Md", false), ("Pdf", true), ("Neither", false)] {
-        command(name, allowed);
-    }
-    for name in ["Any", "EmptyOpts", "Either"] {
-        command(name, true);
-    }
-    assert!(runtime.run_command("CheckPdf", DocumentKind::Pdf)?);
+    command("Neither", false);
+    assert!(runtime.run_command("CheckMarkdown")?);
     Ok(())
 }

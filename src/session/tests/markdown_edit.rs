@@ -54,7 +54,7 @@ impl EditorHarness {
                 .as_ref()
                 .map(|frame| &frame.layout)
                 .or(ordinary.as_deref())
-                .unwrap_or(&Layout::empty_pdf()),
+                .unwrap_or(&Layout::empty()),
         )
     }
 
@@ -64,8 +64,8 @@ impl EditorHarness {
         let width = term.backend().buffer().area.width;
         let layout = {
             let mut state = session.borrow_mut();
-            if state.app.mode() == Mode::Insert || state.app.document().as_pdf().is_some() {
-                Layout::empty_pdf()
+            if state.app.mode() == Mode::Insert {
+                Layout::empty()
             } else if let Some(frame) = state.vcs_diff.frame().cloned() {
                 drop(state);
                 term.draw(|f| session.borrow_mut().draw(f, &frame.layout, &self.runtime))
@@ -516,11 +516,7 @@ fn insert_is_not_a_prompt_or_lua_mapping_mode_and_float_has_priority() {
     assert_eq!(h.source(), "x:/?ubody");
     assert_eq!(h.session.borrow().app.prompt(), "");
     assert_eq!(h.session.cursor_position(BODY_VIEW).unwrap(), None);
-    assert!(
-        h.runtime
-            .run_command("OpenTestFloat", DocumentKind::Markdown)
-            .unwrap()
-    );
+    assert!(h.runtime.run_command("OpenTestFloat").unwrap());
     h.press([Char('i')]);
     assert_eq!(h.source(), "x:/?ubody");
     assert_eq!(h.session.borrow().app.notice(), Some("float mapping"));
@@ -782,44 +778,4 @@ fn replacing_markdown_after_diff_close_retires_the_managed_frame() {
     h.press([Enter]);
     assert!(h.session.borrow().vcs_diff.frame().is_none());
     assert_eq!(h.row(0).trim_end(), "external");
-}
-
-#[cfg(windows)]
-#[test]
-fn pdf_ignores_editing_keys_and_cannot_apply_source_mutations() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("fixture.pdf");
-    fs::write(&path, crate::pdf::fixtures::two_pages()).unwrap();
-    let mut worker = crate::pdf::Worker::default();
-    let file = path.clone();
-    let page = worker
-        .submit(move |renderer| renderer.open(&file))
-        .unwrap()
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap()
-        .unwrap();
-    let mut h = EditorHarness::with_document(Document::pdf(path, page, 1.0), 40, 6, None);
-    let id = h.session.borrow().app.document_id();
-    for ch in "iaIAoOxu".chars() {
-        assert!(!h.send(Char(ch)));
-    }
-    for command in [":w", ":e!"] {
-        h.type_chars(command);
-        h.press([Enter]);
-        assert_eq!(
-            h.session.borrow().app.notice(),
-            Some("このビューは編集できません")
-        );
-    }
-    let mut s = h.session.borrow_mut();
-    for action in [
-        Action::StartInsert(crate::app::edit::InsertKind::Before),
-        Action::DeleteSource,
-        Action::UndoEdit,
-    ] {
-        s.apply(action, &Layout::empty_pdf(), "");
-        assert_eq!(s.app.mode(), Mode::Normal);
-        assert_eq!(s.app.document_id(), id);
-        assert!(!s.app.markdown_dirty());
-    }
 }

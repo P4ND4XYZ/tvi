@@ -30,17 +30,12 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-pub use document_handle::{DocumentInfo, DocumentKind};
+pub use document_handle::DocumentInfo;
 
 pub struct LuaLink {
     pub id: u64,
     pub label: String,
     pub target: String,
-}
-
-pub enum FileOpen {
-    Opened,
-    Pending,
 }
 
 #[derive(Clone)]
@@ -63,10 +58,7 @@ pub trait Host {
     fn project_root(&self, view: u64, markers: &[String]) -> Result<PathBuf, String>;
     fn links(&self, view: u64) -> Result<Vec<LuaLink>, String>;
     fn resolve_link(&self, view: u64, id: u64) -> Result<PathBuf, String>;
-    fn open_file(&self, view: u64, path: &Path) -> Result<FileOpen, String>;
-    fn supports_pdf(&self) -> bool {
-        false
-    }
+    fn open_file(&self, view: u64, path: &Path) -> Result<(), String>;
     fn scroll_to_line(&self, view: u64, line: i64) -> Result<(), String>;
     fn toggle_markdown_view(&self, view: u64) -> Result<(), String>;
     fn open_vcs_diff(
@@ -76,9 +68,6 @@ pub trait Host {
     ) -> Result<bool, String>;
     fn close_vcs_diff(&self, view: u64) -> Result<(), String>;
     fn step_vcs_diff(&self, view: u64, reverse: bool) -> Result<bool, String>;
-    fn pdf_zoom(&self, view: u64) -> Result<f64, String>;
-    fn set_pdf_zoom(&self, view: u64, scale: f64) -> Result<(), String>;
-    fn pan_pdf_x(&self, view: u64, columns: i64) -> Result<(), String>;
     fn open_float(&self, view: u64, options: FloatOptions) -> Result<u64, String>;
     fn update_float(&self, view: u64, float: u64, options: FloatOptions) -> Result<(), String>;
     fn close_float(&self, view: u64, float: u64) -> Result<(), String>;
@@ -293,12 +282,6 @@ impl Runtime {
                 live_state(&state)?.host.notify(&message);
                 Ok(())
             })?,
-        )?;
-        let state = Rc::downgrade(&self.state);
-        ui.set(
-            "supports_pdf",
-            self.lua
-                .create_function(move |_, ()| Ok(live_state(&state)?.host.supports_pdf()))?,
         )?;
         overlay::install(&self.lua, &ui, Rc::downgrade(&self.state))?;
         tvi.set("ui", ui)?;
@@ -551,8 +534,7 @@ impl UserData for ViewHandle {
                 Err(_) => Err("file path is not valid UTF-8".into()),
             };
             match result {
-                Ok(FileOpen::Opened) => (true, Value::Nil).into_lua_multi(lua),
-                Ok(FileOpen::Pending) => (true, Value::Nil, true).into_lua_multi(lua),
+                Ok(()) => (true, Value::Nil).into_lua_multi(lua),
                 Err(error) => (false, error).into_lua_multi(lua),
             }
         });

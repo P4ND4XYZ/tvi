@@ -76,12 +76,12 @@ fn run_with_log_level(dir: &Scratch, args: &[&str], level: &str) -> io::Result<O
 #[test]
 fn invalid_invocations_fail_before_touching_the_terminal() -> io::Result<()> {
     let dir = Scratch::new()?;
-    fs::write(dir.0.join("bad.md"), [0xff])?;
+    fs::write(dir.0.join("bad.txt"), [0xff])?;
     for (args, diagnostic) in [
         (&[][..], "exactly one path"),
         (&["first.md", "second.md"][..], "exactly one path"),
         (&["missing.md"][..], "cannot read"),
-        (&["bad.md"][..], "not valid UTF-8"),
+        (&["bad.txt"][..], "not valid UTF-8"),
     ] {
         let output = run(&dir, args)?;
         assert!(!output.status.success(), "{args:?}");
@@ -99,29 +99,11 @@ fn invalid_invocations_fail_before_touching_the_terminal() -> io::Result<()> {
 #[test]
 fn valid_utf8_path_reaches_terminal_preflight() -> io::Result<()> {
     let dir = Scratch::new()?;
-    fs::write(dir.0.join("文書.md"), "# 日本語")?;
-    let output = run(&dir, &["文書.md"])?;
+    fs::write(dir.0.join("文書.txt"), "# 日本語")?;
+    let output = run(&dir, &["文書.txt"])?;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal required"));
-    Ok(())
-}
-
-#[test]
-fn pdf_cli_does_not_use_markdown_utf8_decoding() -> io::Result<()> {
-    let dir = Scratch::new()?;
-    fs::write(dir.0.join("資料.PDF"), b"%PDF-1.4\n\xff")?;
-    let output = run(&dir, &["資料.PDF"])?;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected = if cfg!(windows) {
-        "interactive terminal required"
-    } else {
-        "PDF viewing is only supported on Windows"
-    };
-    assert!(stderr.contains(expected), "{stderr}");
-    assert!(!stderr.contains("not valid UTF-8"), "{stderr}");
     Ok(())
 }
 

@@ -19,10 +19,10 @@
 ---@class Tvi.KeymapApi
 ---@field set fun(mode: Tvi.KeymapNonVisualMode, keys: string, callback: fun(), opts?: Tvi.KeymapOptions) | fun(mode: "visual", keys: string, callback: fun(path: string, range: Tvi.VisualRange), opts?: Tvi.KeymapOptions) モード別にキーを登録します。VISUALではUTF-8絶対パスと元ファイル順の選択範囲を渡します。
 
----@alias Tvi.DocumentType "md" | "pdf"
+---@alias Tvi.DocumentType "md"
 
 ---@class Tvi.CommandOptions
----@field document_types? Tvi.DocumentType[] 実行時の文書の表示形式。省略時は全形式です。
+---@field document_types? Tvi.DocumentType[] 実行時の文書の表示形式。省略時はMarkdownが対象で、空配列では実行されません。
 
 ---@class Tvi.CommandApi
 ---@field add fun(name: string, callback: fun(), opts?: Tvi.CommandOptions) 引数を取らないコマンドを登録します。名前の重複や不正な引数はLuaエラーです。
@@ -30,7 +30,6 @@
 ---@class Tvi.UiApi
 ---@field current_view fun(): Tvi.View 現在の本文ビューを取得します。
 ---@field notify fun(message: string) 状態欄の通知を更新します。
----@field supports_pdf fun(): boolean このセッションでPDFを表示できるかを返します。
 ---@field open_overlay fun(opts: Tvi.OverlayOptions): Tvi.Overlay 入力を受け取らないオーバーレイを開きます。表示中ならLuaエラーです。
 
 ---@class Tvi.OverlayOptions
@@ -79,17 +78,11 @@
 ---@field next_diff fun(self: Tvi.MarkdownDocument): boolean 次の変更箇所を選んだ場合だけ true。
 ---@field prev_diff fun(self: Tvi.MarkdownDocument): boolean 前の変更箇所を選んだ場合だけ true。
 
----@class Tvi.PdfDocument: Tvi.Document
----@field type fun(self: Tvi.PdfDocument): "pdf" 表示形式を返します。
----@field zoom fun(self: Tvi.PdfDocument): number 表示中の倍率を返します。1.0は本文幅に合わせます。
----@field set_zoom fun(self: Tvi.PdfDocument, scale: number): boolean, string? 倍率変更を要求し、受付時は true, nil、拒否時は false, err を返します。
----@field pan_x fun(self: Tvi.PdfDocument, columns: integer) 表示を指定列数だけ横に移動します。正は右、負は左で、ページの端で止まります。
-
 ---@class Tvi.View: userdata
 ---@field cursor_position fun(self: Tvi.View): Tvi.CursorPosition? 本文カーソルの画面位置を返します。非表示ならnilです。
 ---@field leave_visual fun(self: Tvi.View): boolean カーソルを維持して選択を解除します。解除した場合だけ true。フロートは閉じません。
----@field document fun(self: Tvi.View): Tvi.MarkdownDocument|Tvi.PdfDocument|nil 表示中の文書を返します。文書を開き直したり、履歴から戻ったりした場合は取り直してください。
----@field open_file fun(self: Tvi.View, path: string): boolean, string?, boolean? 絶対パスを開きます。PDFの読み込みを開始した場合は true, nil, true を返します.
+---@field document fun(self: Tvi.View): Tvi.MarkdownDocument|nil 表示中の文書を返します。文書を開き直したり、履歴から戻ったりした場合は取り直してください。
+---@field open_file fun(self: Tvi.View, path: string): boolean, string? 絶対パスのUTF-8ファイルをMarkdownとして開きます。成功時は true, nil、失敗時は false, err を返します。
 ---@field open_float fun(self: Tvi.View, opts: Tvi.OpenFloatOptions): Tvi.Float フロートを開きます。すでに開いている場合は Lua エラーになります。
 
 ---@class Tvi.FloatDisplayOptions

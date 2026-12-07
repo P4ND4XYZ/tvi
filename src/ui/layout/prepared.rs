@@ -79,7 +79,6 @@ impl Layout<'_> {
             cursor: self.cursor,
             logical_rows: self.logical_rows,
             images: self.images,
-            pdf_raster: self.pdf_raster,
             comparison: self
                 .comparison
                 .zip(base)

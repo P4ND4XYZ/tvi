@@ -17,10 +17,9 @@ use command::Command;
 pub(crate) use command::is_builtin_command;
 pub(crate) use cursor::CursorCell;
 pub use cursor::CursorGrid;
-pub(crate) use document::PdfDocument;
 pub use document::{Document, DocumentLink};
 pub use search::{Direction, TextHit};
-pub(crate) use search::{PdfSearch, PreparedSearch, SearchQuery};
+pub(crate) use search::{PreparedSearch, SearchQuery};
 
 const UNSAVED_QUIT: &str = "Unsaved changes. Use :w to save or :q! to quit without saving.";
 
@@ -59,12 +58,6 @@ pub enum Motion {
     HalfUp,
     PageDown,
     PageUp,
-    Start,
-    End,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ScrollEdge {
     Start,
     End,
 }
@@ -369,31 +362,6 @@ impl App {
         &self.document.path
     }
 
-    pub(crate) fn reset_viewport(&mut self, anchor: ViewAnchor) {
-        self.viewport = Viewport {
-            anchor,
-            ..Viewport::default()
-        };
-    }
-
-    /// A repeated scroll at the actual edge, not a scroll that just reaches the edge.
-    pub(crate) fn scroll_edge(&self, motion: Motion, rows: &impl ViewRows) -> Option<ScrollEdge> {
-        if self.mode != Mode::Normal || self.help || self.viewport.height == 0 || rows.len() == 0 {
-            return None;
-        }
-        match motion {
-            Motion::LineDown | Motion::HalfDown | Motion::PageDown
-                if self.viewport.top == self.viewport.last_top(rows) =>
-            {
-                Some(ScrollEdge::End)
-            }
-            Motion::LineUp | Motion::HalfUp | Motion::PageUp if self.viewport.top == 0 => {
-                Some(ScrollEdge::Start)
-            }
-            _ => None,
-        }
-    }
-
     pub fn document_id(&self) -> u64 {
         self.document.id
     }
@@ -550,11 +518,6 @@ impl App {
         }
     }
 
-    pub(crate) fn history_pdf(&self) -> Option<(&Path, &PdfDocument)> {
-        let document = &self.history.last()?.document;
-        Some((&document.path, document.as_pdf()?))
-    }
-
     pub(crate) fn jump_back(&mut self) {
         if self.check_document_departure().is_err() {
             return;
@@ -659,14 +622,7 @@ impl App {
         }
     }
 
-    pub(crate) fn reflow_current_height(&mut self, rows: &impl ViewRows) {
-        self.viewport.reflow(rows, self.viewport.height);
-    }
-
-    pub(crate) fn viewport_height(&self) -> usize {
-        self.viewport.height
-    }
-
+    #[cfg(test)]
     pub(crate) fn show_top_row(&mut self, rows: &impl ViewRows, row: usize) {
         self.viewport.show(row, rows);
         self.viewport.diff_target = None;
@@ -719,7 +675,7 @@ impl App {
             ) if self.document.markdown().is_some() && self.move_cursor(motion, rows) => {}
             (Mode::Normal, Action::Move(motion)) => {
                 let old_top = self.viewport.top;
-                self.document.navigate(&mut self.viewport, motion, rows);
+                self.viewport.navigate(motion, rows);
                 if let Some(grid) = rows.cursor_grid()
                     && (self.viewport.top != old_top
                         || matches!(motion, Motion::Start | Motion::End))
@@ -848,7 +804,7 @@ impl App {
         }
     }
 
-    pub(crate) fn finish_search_input(&mut self) -> String {
+    fn finish_search_input(&mut self) -> String {
         self.mode = Mode::Normal;
         std::mem::take(&mut self.prompt)
     }

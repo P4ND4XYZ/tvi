@@ -1,8 +1,6 @@
 mod copy;
 mod cursor;
 pub(super) mod diff;
-pub(crate) mod pdf_marks;
-mod pdf_zoom;
 mod prepared;
 mod source;
 mod table;
@@ -14,7 +12,7 @@ use image::DynamicImage;
 use ratatui::{
     Frame,
     buffer::CellWidth,
-    layout::{Rect, Size},
+    layout::Rect,
     style::Style,
     text::{Line, Span, Text},
 };
@@ -65,24 +63,11 @@ pub struct Layout<'a> {
     cursor: Option<CursorGrid>,
     logical_rows: Vec<usize>,
     images: Vec<PlacedImage>,
-    pdf_raster: Option<pdf_zoom::Raster>,
     pub(super) comparison: Option<Box<diff::Comparison<'a>>>,
 }
 
-// Four new tiles per frame: at most 128 KiB raw RGBA (under 180 KiB of
-// base64 plus Kitty transfer framing), independently of viewport size.
-const PDF_TILE_PIXELS: u32 = 8 * 1024;
-const PDF_TILES_PER_FRAME: usize = 4;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PdfGeometry {
-    pub columns: u16,
-    pub cell_width: u16,
-    pub cell_height: u16,
-}
-
 impl Layout<'static> {
-    pub fn empty_pdf() -> Self {
+    pub fn empty() -> Self {
         Self {
             text: Text::default(),
             rows: Vec::new(),
@@ -94,70 +79,8 @@ impl Layout<'static> {
             cursor: None,
             logical_rows: Vec::new(),
             images: Vec::new(),
-            pdf_raster: None,
             comparison: None,
         }
-    }
-
-    pub fn pdf_page(
-        image: &image::DynamicImage,
-        aspect_height: f64,
-        geometry: PdfGeometry,
-        scale: f64,
-        decorate: impl FnOnce(&mut image::RgbaImage),
-    ) -> Option<Self> {
-        const ANCHOR_SCALE: usize = 1 << 18;
-        let raster = geometry.raster(aspect_height, scale)?;
-        let pdf_zoom::Raster {
-            width,
-            height,
-            columns,
-            rows,
-            tile_columns,
-            tile_rows,
-            ..
-        } = raster;
-        let cw = u32::from(geometry.cell_width);
-        let ch = u32::from(geometry.cell_height);
-        let mut pixels = image
-            .resize_exact(width, height, image::imageops::FilterType::Triangle)
-            .into_rgba8();
-        decorate(&mut pixels);
-        let mut layout = Self::empty_pdf();
-        layout.pdf_raster = Some(raster);
-        for row in 0..rows {
-            let byte = (usize::from(row) * ANCHOR_SCALE).div_ceil(usize::from(rows));
-            layout.rows.push(Row {
-                anchor: ViewAnchor::text(byte),
-                cells: Vec::new(),
-            });
-        }
-        for start in (0..rows).step_by(usize::from(tile_rows)) {
-            let tile_rows = tile_rows.min(rows - start);
-            let y = u32::from(start) * ch;
-            let tile_height = u32::from(tile_rows) * ch;
-            for column in (0..columns).step_by(usize::from(tile_columns)) {
-                let tile_columns = tile_columns.min(columns - column);
-                let x = u32::from(column) * cw;
-                let tile_width = u32::from(tile_columns) * cw;
-                let mut tile = image::RgbaImage::new(tile_width, tile_height);
-                let visible = image::imageops::crop_imm(
-                    &pixels,
-                    x,
-                    y,
-                    tile_width.min(width - x),
-                    tile_height.min(height - y),
-                );
-                image::imageops::replace(&mut tile, &visible.to_image(), 0, 0);
-                layout.images.push(PlacedImage::pdf_tile(
-                    tile,
-                    Size::new(tile_columns, tile_rows),
-                    usize::from(start),
-                    column,
-                )?);
-            }
-        }
-        Some(layout)
     }
 }
 
@@ -210,7 +133,6 @@ impl<'a> Layout<'a> {
             cursor: None,
             logical_rows: Vec::with_capacity(original.lines.len() + 1),
             images: Vec::new(),
-            pdf_raster: None,
             comparison: None,
         };
         if width != 0 {
@@ -370,7 +292,6 @@ impl<'a> Layout<'a> {
         &self,
         body: Rect,
         top: usize,
-        left: u16,
         overlay: Option<Rect>,
     ) -> impl Iterator<Item = &PlacedImage> {
         let first = self.images.partition_point(|image| image.rows.end <= top);
@@ -379,99 +300,23 @@ impl<'a> Layout<'a> {
             .take_while(move |image| {
                 !body.is_empty() && image.rows.start < top + usize::from(body.height)
             })
-            .filter(move |image| image.visible_at_columns(left, body.width))
             .filter(move |image| {
                 // The first placeholder may contain a Kitty upload command. Hiding
-                // an intersecting tile before drawing keeps it eligible for upload
+                // an intersecting image before drawing keeps it eligible for upload
                 // when the overlay moves, instead of overwriting the command later.
                 !overlay.is_some_and(|overlay| {
                     let overlap = body.intersection(overlay);
                     !overlap.is_empty()
                         && image.rows.start < top + usize::from(overlap.bottom() - body.y)
                         && top + usize::from(overlap.top() - body.y) < image.rows.end
-                        && image.visible_at_columns(
-                            left.saturating_add(overlap.x - body.x),
-                            overlap.width,
-                        )
+                        && image.width() > overlap.x - body.x
                 })
             })
     }
 
-    pub(crate) fn pdf_row(&self, from_top: f64) -> usize {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "hit fractions lie within the raster's finite row count"
-        )]
-        let row = (from_top * self.pdf_raster.map_or(0.0, |raster| raster.height_in_cells)).floor()
-            as usize;
-        row.min(self.rows.len().saturating_sub(1))
-    }
-
-    pub(crate) fn pdf_row_boundary(&self, row: usize) -> Option<f64> {
-        let raster = self.pdf_raster?;
-        Some(f64::from(u16::try_from(row).ok()?) / raster.height_in_cells)
-    }
-
-    pub(crate) fn pdf_center_x(&self, width: u16, center: f64) -> f64 {
-        self.pdf_raster.map_or(center, |raster| {
-            raster.center_x(width, raster.left(width, center))
-        })
-    }
-
-    pub(crate) fn pdf_pan_x(&self, width: u16, center: f64, columns: i64) -> f64 {
-        self.pdf_raster
-            .map_or(center, |raster| raster.pan_x(width, center, columns))
-    }
-
-    pub(crate) fn pdf_center_y(&self, height: usize, top: usize) -> Option<f64> {
-        Some(self.pdf_raster?.center_y(height, top))
-    }
-
-    pub(crate) fn pdf_top(&self, height: usize, center: f64) -> usize {
-        self.pdf_raster
-            .map_or(0, |raster| raster.top(height, center))
-    }
-
-    pub(crate) fn pdf_reveal_x(&self, width: u16, center: f64, hit: (f64, f64)) -> f64 {
-        self.pdf_raster
-            .map_or(center, |raster| raster.reveal_x(width, center, hit))
-    }
-
-    fn image_viewport(&self, mut body: Rect, center: f64) -> (Rect, u16) {
-        let Some(raster) = self.pdf_raster else {
-            return (body, 0);
-        };
-        let left = raster.left(body.width, center);
-        if raster.columns < body.width {
-            body.x += (body.width - raster.columns) / 2;
-            body.width = raster.columns;
-        }
-        (body, left)
-    }
-
-    #[cfg(test)]
-    pub fn pdf_transfer_pending(&self, body: Rect, top: usize, center: f64) -> bool {
-        self.pdf_transfer_pending_with_overlay(body, top, center, None)
-    }
-
-    pub fn pdf_transfer_pending_with_overlay(
-        &self,
-        body: Rect,
-        top: usize,
-        center: f64,
-        overlay: Option<Rect>,
-    ) -> bool {
-        let (body, left) = self.image_viewport(body, center);
-        self.pdf_raster.is_some()
-            && self
-                .visible_images(body, top, left, overlay)
-                .any(|image| image.transmitted_id().is_none())
-    }
-
     #[cfg(test)]
     pub fn draw_images(&self, frame: &mut Frame<'_>, body: Rect, top: usize) {
-        self.draw_images_at(frame, body, top, 0.5, None);
+        self.draw_images_at(frame, body, top, None);
     }
 
     pub(crate) fn draw_images_at(
@@ -479,19 +324,10 @@ impl<'a> Layout<'a> {
         frame: &mut Frame<'_>,
         body: Rect,
         top: usize,
-        center: f64,
         overlay: Option<Rect>,
     ) {
-        let (body, left) = self.image_viewport(body, center);
-        let mut new_tiles = 0;
-        for image in self.visible_images(body, top, left, overlay) {
-            if self.pdf_raster.is_some() && image.transmitted_id().is_none() {
-                if new_tiles == PDF_TILES_PER_FRAME {
-                    continue;
-                }
-                new_tiles += 1;
-            }
-            image.draw(frame, body, top, left);
+        for image in self.visible_images(body, top, overlay) {
+            image.draw(frame, body, top);
         }
     }
 
@@ -729,167 +565,36 @@ mod tests {
     const EXAMPLE: &str = include_str!("layout/fixtures/rendering.md");
 
     #[test]
-    fn pdf_kitty_placement_spans_body_width_and_keeps_the_last_tile_rows()
+    fn overlay_defers_only_intersecting_kitty_images_without_losing_their_upload()
     -> Result<(), Box<dyn std::error::Error>> {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let pixels = image::DynamicImage::new_rgb8(13, 26);
-        let geometry = PdfGeometry {
-            columns: 162,
+        let mut layout = Layout::empty();
+        let pixels = DynamicImage::new_rgb8(8, 4);
+        let mode = ImageMode::Kitty {
             cell_width: 2,
             cell_height: 4,
         };
-        let layout =
-            Layout::pdf_page(&pixels, 2.0, geometry, 1.0, |_| {}).ok_or("page was not placed")?;
-        assert_eq!(layout.len(), 162);
-        let mut terminal = Terminal::new(TestBackend::new(164, 4))?;
-        terminal.draw(|frame| layout.draw_images(frame, Rect::new(1, 0, 162, 3), 159))?;
-        let buffer = terminal.backend().buffer();
-        for y in 0..3 {
-            for x in [1, 128, 129, 162] {
-                assert!(
-                    buffer[(x, y)].symbol().contains('\u{10eeee}'),
-                    "no page pixel at {x},{y}"
-                );
-            }
-            assert_eq!(buffer[(0, y)].symbol(), " ");
-            assert_eq!(buffer[(163, y)].symbol(), " ");
+        for row in [0, 2] {
+            layout
+                .images
+                .push(PlacedImage::new(&pixels, 8, row, mode).ok_or("no image")?);
         }
-        assert_eq!(buffer[(1, 3)].symbol(), " ");
-        assert_eq!(layout.transmitted_ids().count(), 4);
-        Ok(())
-    }
-
-    #[test]
-    fn fractional_pdf_zoom_pads_the_last_cell_and_starts_each_visible_tile_at_its_column()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let geometry = PdfGeometry {
-            columns: 85,
-            cell_width: 2,
-            cell_height: 4,
-        };
-        let pixels = image::DynamicImage::new_rgb8(13, 13);
-        let layout = Layout::pdf_page(&pixels, 1.0, geometry, 2.005, |raster| {
-            assert_eq!(raster.dimensions(), (341, 341));
-        })
-        .ok_or("page was not placed")?;
-        assert_eq!(layout.len(), 86);
-        let mut terminal = Terminal::new(TestBackend::new(87, 5))?;
-        let body = Rect::new(1, 1, 85, 3);
-        // Right-aligned viewport starts at raster column 86, inside the
-        // first tile. The next tile must restart at its own column zero.
-        let right = layout.pdf_pan_x(85, 0.5, i64::MAX);
-        terminal.draw(|frame| layout.draw_images_at(frame, body, 2, right, None))?;
-        let buffer = terminal.backend().buffer();
-        let (_, first_marks) = buffer[(1, 1)]
-            .symbol()
-            .rsplit_once('\u{10eeee}')
-            .ok_or("first visible tile did not render")?;
-        let offsets: Vec<_> = first_marks.chars().take(2).map(u32::from).collect();
-        assert_eq!(offsets, [0x30e, 0x732], "first visible tile row and column");
-        assert!(
-            buffer[(43, 1)]
-                .symbol()
-                .contains("\u{10eeee}\u{30e}\u{305}")
-        );
-        assert!(buffer[(85, 3)].symbol().contains('\u{10eeee}'));
-        for cell in [(0, 1), (86, 1), (1, 0), (1, 4)] {
-            assert_eq!(buffer[cell].symbol(), " ");
-        }
-        assert_eq!(layout.transmitted_ids().count(), 2);
-        assert!(!layout.pdf_transfer_pending(body, 2, right));
-        Ok(())
-    }
-
-    #[test]
-    fn overlay_defers_only_intersecting_kitty_tiles_without_losing_their_upload()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let geometry = PdfGeometry {
-            columns: 162,
-            cell_width: 2,
-            cell_height: 4,
-        };
-        let pixels = image::DynamicImage::new_rgb8(30, 30);
-        let layout =
-            Layout::pdf_page(&pixels, 1.0, geometry, 1.0, |_| {}).ok_or("no PDF layout")?;
-        let body = Rect::new(1, 1, 162, 3);
-        let overlay = Some(Rect::new(1, 1, 3, 2));
-        let mut terminal = Terminal::new(TestBackend::new(164, 5))?;
-        terminal.draw(|frame| layout.draw_images_at(frame, body, 0, 0.5, overlay))?;
+        let body = Rect::new(1, 1, 8, 4);
+        let overlay = Some(Rect::new(3, 1, 2, 1));
+        let mut terminal = Terminal::new(TestBackend::new(10, 6))?;
+        terminal.draw(|frame| layout.draw_images_at(frame, body, 0, overlay))?;
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 1)].symbol(), " ");
-        assert!(buffer[(129, 1)].symbol().contains('\u{10eeee}'));
+        assert!(buffer[(1, 3)].symbol().contains('\u{10eeee}'));
         assert_eq!(layout.transmitted_ids().count(), 1);
-        assert!(!layout.pdf_transfer_pending_with_overlay(body, 0, 0.5, overlay));
-        assert!(layout.pdf_transfer_pending(body, 0, 0.5));
-        terminal.draw(|frame| layout.draw_images_at(frame, body, 0, 0.5, None))?;
+        terminal.draw(|frame| layout.draw_images_at(frame, body, 0, None))?;
         assert!(
             terminal.backend().buffer()[(1, 1)]
                 .symbol()
                 .contains("a=T,U=1")
         );
         assert_eq!(layout.transmitted_ids().count(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn desktop_pdf_transfers_only_a_bounded_batch_of_visible_tiles_each_frame()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let geometry = PdfGeometry {
-            columns: 128,
-            cell_width: 10,
-            cell_height: 20,
-        };
-        let image = image::DynamicImage::new_rgb8(40, 160);
-        let layout =
-            Layout::pdf_page(&image, 4.0, geometry, 1.0, |_| {}).ok_or("page was not placed")?;
-        let body = Rect::new(0, 0, 128, 47);
-        let mut screen = Terminal::new(TestBackend::new(128, 48))?;
-        for top in [0, 48] {
-            let mut frames = 0;
-            while layout.pdf_transfer_pending(body, top, 0.5) {
-                screen.draw(|frame| layout.draw_images(frame, body, top))?;
-                let bytes: usize = screen
-                    .backend()
-                    .buffer()
-                    .content
-                    .iter()
-                    .map(ratatui::buffer::Cell::symbol)
-                    .filter(|symbol| symbol.contains("\x1b_G"))
-                    .map(str::len)
-                    .sum();
-                assert!(
-                    (1..180 * 1024).contains(&bytes),
-                    "one frame wrote {bytes} Kitty bytes"
-                );
-                frames += 1;
-                assert!(frames <= 60, "visible tile transfer never finished");
-            }
-            assert!(
-                frames > 1,
-                "a large viewport should transfer in multiple batches"
-            );
-            assert!(
-                screen.backend().buffer()[(127, 46)]
-                    .symbol()
-                    .contains('\u{10eeee}')
-            );
-            screen.draw(|frame| layout.draw_images(frame, body, top))?;
-            assert!(
-                screen
-                    .backend()
-                    .buffer()
-                    .content
-                    .iter()
-                    .all(|cell| !cell.symbol().contains("\x1b_G"))
-            );
-        }
         Ok(())
     }
 

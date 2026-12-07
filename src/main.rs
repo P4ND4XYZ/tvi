@@ -9,7 +9,6 @@ mod lua;
 mod markdown;
 mod mermaid;
 mod net;
-mod pdf;
 mod process;
 mod session;
 mod terminal;
@@ -24,10 +23,6 @@ mod vcs;
 mod windows_job;
 
 fn main() -> ExitCode {
-    #[cfg(windows)]
-    if let Some(status) = pdf::text::worker_entry() {
-        return status;
-    }
     logging::init();
     logging::emit(
         logging::Level::Debug,
@@ -63,9 +58,6 @@ fn run() -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "file path is not valid UTF-8",
         ));
-    }
-    if pdf::is_pdf(path) {
-        return session::start_pdf(file.into());
     }
     session::run(session::read_document(path)?)
 }

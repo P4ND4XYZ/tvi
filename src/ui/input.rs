@@ -341,21 +341,18 @@ impl Keymap {
         Ok(())
     }
 
-    fn find(&self, mode: KeymapMode, keys: &[KeyEvent], markdown: bool) -> KeyMatch {
+    fn find(&self, mode: KeymapMode, keys: &[KeyEvent]) -> KeyMatch {
         let mut matched = KeyMatch::default();
         if matches!(mode, KeymapMode::Normal | KeymapMode::Visual) {
             let (builtins, additions) = match mode {
-                KeymapMode::Visual if markdown => (VISUAL_BINDINGS, MARKDOWN_VISUAL_BINDINGS),
-                KeymapMode::Visual => (VISUAL_BINDINGS, &[][..]),
-                _ if markdown => (NORMAL_BINDINGS, MARKDOWN_BINDINGS),
-                _ => (NORMAL_BINDINGS, &[][..]),
+                KeymapMode::Visual => (VISUAL_BINDINGS, MARKDOWN_VISUAL_BINDINGS),
+                _ => (NORMAL_BINDINGS, MARKDOWN_BINDINGS),
             };
-            let markdown_motions = if markdown {
-                MARKDOWN_BODY_BINDINGS
-            } else {
-                &[]
-            };
-            for &(sequence, action) in builtins.iter().chain(additions).chain(markdown_motions) {
+            for &(sequence, action) in builtins
+                .iter()
+                .chain(additions)
+                .chain(MARKDOWN_BODY_BINDINGS)
+            {
                 if keys.len() <= sequence.len()
                     && keys
                         .iter()
@@ -466,7 +463,7 @@ impl Input {
         keymap: &Keymap,
         now: Instant,
     ) -> Option<Dispatch> {
-        self.dispatch_body_at(key, mode, help_open, true, keymap, now)
+        self.dispatch_body_at(key, mode, help_open, keymap, now)
     }
 
     pub(crate) fn dispatch_body(
@@ -474,10 +471,9 @@ impl Input {
         key: KeyEvent,
         mode: Mode,
         help_open: bool,
-        markdown: bool,
         keymap: &Keymap,
     ) -> Option<Dispatch> {
-        self.dispatch_body_at(key, mode, help_open, markdown, keymap, Instant::now())
+        self.dispatch_body_at(key, mode, help_open, keymap, Instant::now())
     }
 
     fn dispatch_body_at(
@@ -485,7 +481,6 @@ impl Input {
         key: KeyEvent,
         mode: Mode,
         help_open: bool,
-        markdown: bool,
         keymap: &Keymap,
         now: Instant,
     ) -> Option<Dispatch> {
@@ -534,7 +529,7 @@ impl Input {
             let matched = if repeat && self.pending.len() > 1 {
                 KeyMatch::default()
             } else {
-                keymap.find(mode, &self.pending, markdown)
+                keymap.find(mode, &self.pending)
             };
             if matched.prefix && !repeat {
                 if let Some(dispatch) = matched.action {
@@ -786,34 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn markdown_only_bindings_do_not_claim_pdf_keys() -> Result<(), String> {
-        let mut input = Input::default();
-        let mut map = Keymap::default();
-        for code in [Char('v'), Char('h'), Char('l'), Left, Right] {
-            let key = KeyEvent::new(code, KeyModifiers::NONE);
-            assert!(
-                input
-                    .dispatch_body(key, Mode::Normal, false, false, &map)
-                    .is_none()
-            );
-            assert!(
-                input
-                    .dispatch_body(key, Mode::Normal, false, true, &map)
-                    .is_some()
-            );
-        }
-        map.register(KeymapMode::Normal, "v", 3, None)?;
-        let key = KeyEvent::new(Char('v'), KeyModifiers::NONE);
-        assert_eq!(
-            input
-                .dispatch_body(key, Mode::Normal, false, false, &map)
-                .map(|d| d.action),
-            Some(InputAction::Lua(3)),
-        );
-        Ok(())
-    }
-
-    #[test]
     fn markdown_row_edge_and_line_selection_keys_are_scoped() {
         let keymap = Keymap::default();
         let mut input = Input::default();
@@ -824,23 +791,18 @@ mod tests {
         ] {
             for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
                 let key = KeyEvent::new(Char(ch), modifiers);
-                for (mode, markdown, expected) in [
-                    (Mode::Normal, true, Some(action)),
-                    (Mode::Visual, true, (ch != 'V').then_some(action)),
-                    (Mode::Normal, false, None),
-                    (Mode::Command, true, Some(Action::Insert(ch))),
-                    (
-                        Mode::Search(Direction::Forward),
-                        true,
-                        Some(Action::Insert(ch)),
-                    ),
+                for (mode, expected) in [
+                    (Mode::Normal, Some(action)),
+                    (Mode::Visual, (ch != 'V').then_some(action)),
+                    (Mode::Command, Some(Action::Insert(ch))),
+                    (Mode::Search(Direction::Forward), Some(Action::Insert(ch))),
                 ] {
                     assert_eq!(
                         input
-                            .dispatch_body(key, mode, false, markdown, &keymap)
+                            .dispatch_body(key, mode, false, &keymap)
                             .map(|dispatch| dispatch.action),
                         expected.map(InputAction::Builtin),
-                        "{ch}, {modifiers:?}, {mode:?}, markdown={markdown}"
+                        "{ch}, {modifiers:?}, {mode:?}"
                     );
                 }
             }
@@ -859,21 +821,19 @@ mod tests {
             ('#', Action::SearchAtCursor(Direction::Backward)),
         ] {
             let key = KeyEvent::new(Char(ch), KeyModifiers::NONE);
-            for markdown in [true, false] {
-                for (mode, expected) in [
-                    (Mode::Normal, markdown.then_some(action)),
-                    (Mode::Visual, markdown.then_some(action)),
-                    (Mode::Command, Some(Action::Insert(ch))),
-                    (Mode::Search(Direction::Forward), Some(Action::Insert(ch))),
-                ] {
-                    assert_eq!(
-                        Input::default()
-                            .dispatch_body(key, mode, false, markdown, &keymap)
-                            .map(|dispatch| dispatch.action),
-                        expected.map(InputAction::Builtin),
-                        "{ch}, {mode:?}, markdown={markdown}",
-                    );
-                }
+            for (mode, expected) in [
+                (Mode::Normal, Some(action)),
+                (Mode::Visual, Some(action)),
+                (Mode::Command, Some(Action::Insert(ch))),
+                (Mode::Search(Direction::Forward), Some(Action::Insert(ch))),
+            ] {
+                assert_eq!(
+                    Input::default()
+                        .dispatch_body(key, mode, false, &keymap)
+                        .map(|dispatch| dispatch.action),
+                    expected.map(InputAction::Builtin),
+                    "{ch}, {mode:?}",
+                );
             }
         }
     }
@@ -961,24 +921,18 @@ mod tests {
     fn copy_is_only_bound_in_markdown_visual_mode() {
         let map = Keymap::default();
         let key = KeyEvent::new(Char('y'), KeyModifiers::NONE);
-        for (mode, markdown, expected) in [
-            (Mode::Visual, true, Some(Action::CopyVisual)),
-            (Mode::Visual, false, None),
-            (Mode::Normal, true, None),
-            (Mode::Normal, false, None),
-            (Mode::Command, true, Some(Action::Insert('y'))),
-            (
-                Mode::Search(Direction::Forward),
-                true,
-                Some(Action::Insert('y')),
-            ),
+        for (mode, expected) in [
+            (Mode::Visual, Some(Action::CopyVisual)),
+            (Mode::Normal, None),
+            (Mode::Command, Some(Action::Insert('y'))),
+            (Mode::Search(Direction::Forward), Some(Action::Insert('y'))),
         ] {
             assert_eq!(
                 Input::default()
-                    .dispatch_body(key, mode, false, markdown, &map)
+                    .dispatch_body(key, mode, false, &map)
                     .map(|d| d.action),
                 expected.map(InputAction::Builtin),
-                "{mode:?}, markdown={markdown}"
+                "{mode:?}"
             );
         }
     }
@@ -1021,10 +975,9 @@ mod tests {
         keymap.register(KeymapMode::Visual, "^", 4, None)?;
         keymap.register(KeymapMode::Visual, "^x", 5, None)?;
         let mut input = Input::default();
-        for (ch, mode, markdown, expected) in [
-            ('V', Mode::Normal, true, InputAction::Lua(1)),
-            ('V', Mode::Normal, false, InputAction::Lua(1)),
-            ('$', Mode::Normal, true, InputAction::Lua(3)),
+        for (ch, mode, expected) in [
+            ('V', Mode::Normal, InputAction::Lua(1)),
+            ('$', Mode::Normal, InputAction::Lua(3)),
         ] {
             assert_eq!(
                 input
@@ -1032,7 +985,6 @@ mod tests {
                         KeyEvent::new(Char(ch), KeyModifiers::SHIFT),
                         mode,
                         false,
-                        markdown,
                         &keymap,
                     )
                     .map(|dispatch| dispatch.action),

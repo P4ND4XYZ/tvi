@@ -9,17 +9,16 @@ use std::{
 };
 
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 
 pub(crate) struct Job(OwnedHandle);
 
 impl Job {
     #[allow(unsafe_code, reason = "Windows job limits have no std equivalent")]
-    pub(crate) fn new(memory_limit: Option<usize>) -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: null arguments create a private, unnamed, non-inheritable job.
         let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if handle.is_null() {
@@ -29,13 +28,6 @@ impl Job {
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if let Some(bytes) = memory_limit {
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY
-                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-            limits.BasicLimitInformation.ActiveProcessLimit = 1;
-            limits.ProcessMemoryLimit = bytes;
-        }
         // SAFETY: the structure and its length match the class, and the handle is live.
         if unsafe {
             SetInformationJobObject(
@@ -50,34 +42,6 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(handle))
-    }
-
-    #[allow(
-        unsafe_code,
-        reason = "Windows job limit queries have no std equivalent"
-    )]
-    pub(crate) fn current_is_limited(memory_limit: usize) -> bool {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        let Ok(size) = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()) else {
-            return false;
-        };
-        // SAFETY: a null job handle queries the caller's job; the output buffer
-        // and its size match this information class.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                ptr::null_mut(),
-                JobObjectExtendedLimitInformation,
-                ptr::from_mut(&mut limits).cast(),
-                size,
-                ptr::null_mut(),
-            )
-        } != 0;
-        let required = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-        ok && limits.BasicLimitInformation.LimitFlags & required == required
-            && limits.BasicLimitInformation.ActiveProcessLimit == 1
-            && (1..=memory_limit).contains(&limits.ProcessMemoryLimit)
     }
 
     #[allow(unsafe_code, reason = "job attachment has no std equivalent")]
@@ -136,7 +100,7 @@ pub(crate) mod managed {
 
     impl Running {
         pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
-            let job = Job::new(None)?;
+            let job = Job::new()?;
             let child = command
                 .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
                 .spawn()?;

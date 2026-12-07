@@ -23,7 +23,8 @@ local function setup(responses)
   end
   function view:open_file(path)
     opened[#opened + 1] = path
-    return true, nil, model.pdf_pending
+    if model.open_error then return false, model.open_error end
+    return true, nil
   end
   model.press = function(name, input)
     model.on_key(model.float, { name = name, text = input })
@@ -33,7 +34,6 @@ local function setup(responses)
   _G.tvi = {
     ui = {
       current_view = function() return view end,
-      supports_pdf = function() return model.pdf_supported == true end,
       notify = function(message) notices[#notices + 1] = message end,
     },
     process = {
@@ -81,15 +81,19 @@ return function()
   assert(model.opened[1] == model.root .. sep .. "notes" .. sep .. "資料 a.md")
   assert(model.display == nil)
 
-  assert(table.concat(model.calls[1].args, " "):find("--extension md", 1, true))
-  assert(not table.concat(model.calls[1].args, " "):find("--extension pdf", 1, true))
-  model = setup({ { result = { ok = true, stdout = "./manual.PDF\0" } } })
-  model.pdf_supported, model.pdf_pending = true, true
+  assert(table.concat(model.calls[1].args, " ") == "--type f --extension md --color never --print0")
+
+  model = setup({ { result = { ok = true, stdout = "./a.md\0./b.md\0" } } })
   assert(files.open())
-  assert(table.concat(model.calls[1].args, " "):find("--extension pdf", 1, true))
+  model.press("C-n")
+  model.open_error = "cannot read"
   model.press("Enter")
-  assert(model.opened[1] == model.root .. sep .. "manual.PDF")
-  assert(model.display.focus_line == 1 and #model.notices == 0)
+  assert(model.display.focus_line == 2 and model.display.lines[2] == "b.md")
+  assert(model.notices[1] == "cannot read")
+  model.open_error = nil
+  model.press("Enter")
+  assert(model.opened[1] == model.root .. sep .. "b.md")
+  assert(model.opened[2] == model.opened[1] and model.display == nil)
 
   local missing = { err = { kind = "not_found", message = "missing" } }
   model = setup({ missing, { result = { ok = true, code = 0, stdout = "" } } })
