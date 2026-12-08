@@ -1,32 +1,14 @@
 # AGENTS.md
 
-## 仕様・設計文書のまとめ方
+## Documentation
 
-### 配置と構成
+- Document tvi core and its public API in `docs/`; put individual plugin and color preset setup and usage in `plugins/`.
+- Use `docs/index.md` as the entry point: summarize purpose, workflow, scope, and exclusions, with brief descriptions and relative links. Each document under `docs/` links back to the index. Keep the index and related docs in sync; check relative links and Markdown formatting after edits.
+- Write concise Japanese, leading with the purpose and what the feature does. In `docs/features/`, use one file per user-facing feature, not per module. Cover workflows, actions, outcomes, and limits; use tables for keybindings and commands.
+- Keep design separate in `docs/design/`: explain module responsibilities, dependency direction, external library boundaries, and adapter roles. Use relative links rather than duplicating content. Omit details evident from code, but retain important contracts, constraints, and rationale.
+- Avoid unnecessary headings, empty sections, and overly granular files. Distinguish agreed specifications from proposed extensions. Do not make progress or approval status permanent sections.
 
-- 仕様・設計文書は`docs/`にまとめ、`docs/index.md`を全体の目次・入口にします。
-- `docs/index.md`には、目的、利用の流れ、対象範囲と対象外を簡潔に記載し、各文書への相対リンクと短い説明を載せます。
-- 機能仕様は`docs/features/`に置き、利用者から見た機能ごとにファイルを分割します。内部モジュールごとの分割にはしません。
-- 設計方針は`docs/design/`に分け、モジュールの責務、依存方向、外部ライブラリとの境界、adapterの役割などを説明します。
-- 各文書には`docs/index.md`へ戻る相対リンクを設けます。
-- `docs/`にはtvi本体と公開APIを記載します。個別のLuaプラグインや配色プリセットの設定・使い方は`plugins/`に記載します。
+## Lua
 
-### 記述の粒度
-
-- 日本語で簡潔に記述し、まず「何のための、どのような機能か」を説明します。
-- 機能仕様には、主な利用の流れ、操作と結果、利用上の制約を必要な範囲で記載します。キーバインドやコマンドの対応関係は表にまとめます。
-- 機能仕様と内部設計を混在させず、関連する文書を相対リンクで参照します。
-- 内部関数の一覧、処理手順の疑似コード、アルゴリズムの細部など、コードから直接分かる実装詳細は繰り返しません。ただし、重要な契約・制約や設計理由は文書に残します。
-- 同じ内容は複数の文書へ重複して記載せず、説明元への参照を使います。
-- 見出しは必要なものだけ設け、空の節や過剰に細かい文書を作りません。
-- 合意した仕様と将来の拡張候補を区別し、未合意の提案を確定仕様として記載しません。
-- 作業進捗や合意状況は、仕様・設計文書の常設項目にしません。
-
-### 更新と確認
-
-- 文書を追加・変更するときは、`docs/index.md`と関連する文書の説明・リンクも整合させます。
-- 文書の変更後は、相対リンクの参照先とMarkdownの基本書式を確認します。
-
-## Luaプラグインのテスト
-
-- Luaプラグインを追加するときは、`plugins/tests/` にテストを追加し、`plugins/tests/testrunner.lua` に登録します。
+- The Lua runtime must not reference individual plugins. Users load plugins and assign keys in their Lua configuration.
+- For each new Lua plugin, add tests under `plugins/tests/` and register them in `plugins/tests/testrunner.lua`.
