@@ -245,12 +245,22 @@ struct Binding {
     keys: Vec<Chord>,
     id: u64,
     _description: Option<String>,
-    is_default: bool,
 }
 
-#[derive(Default)]
 pub struct Keymap {
     bindings: Vec<Binding>,
+    leader: Chord,
+    leader_locked: bool,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self {
+            bindings: Vec::new(),
+            leader: Chord::plain(Char(' ')),
+            leader_locked: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -269,8 +279,36 @@ impl KeyMatch {
     }
 }
 
+fn character_find_direction(key: KeyEvent) -> Option<Direction> {
+    let chord = Chord::from(key);
+    if key.kind != KeyEventKind::Press || !chord.unmodified() {
+        return None;
+    }
+    match chord.code {
+        Char('f') => Some(Direction::Forward),
+        Char('F') => Some(Direction::Backward),
+        _ => None,
+    }
+}
+
 impl Keymap {
-    /// Registers a sequence of literal characters and Vim-style key tokens.
+    pub(crate) fn set_leader(&mut self, key: &str) -> Result<(), String> {
+        if self.leader_locked {
+            return Err("leader is already used by a mapping".to_owned());
+        }
+        let (sequence, _) = parse_sequence(key, None)?;
+        let [leader] = sequence.as_slice() else {
+            return Err("leader must be exactly one key".to_owned());
+        };
+        if leader.code == Esc || (matches!(leader.code, Char('f' | 'F')) && leader.unmodified()) {
+            return Err("key is reserved and cannot be used as leader".to_owned());
+        }
+        self.leader = *leader;
+        Ok(())
+    }
+
+    /// Registers literal characters and Vim-style key tokens, expanding
+    /// <Leader> in Normal mode before checking conflicts.
     ///
     /// # Errors
     ///
@@ -283,27 +321,8 @@ impl Keymap {
         id: u64,
         desc: Option<String>,
     ) -> Result<(), String> {
-        self.register_binding(mode, keys, id, desc, false)
-    }
-
-    pub fn register_default(
-        &mut self,
-        mode: KeymapMode,
-        keys: &str,
-        id: u64,
-    ) -> Result<(), String> {
-        self.register_binding(mode, keys, id, None, true)
-    }
-
-    fn register_binding(
-        &mut self,
-        mode: KeymapMode,
-        keys: &str,
-        id: u64,
-        desc: Option<String>,
-        is_default: bool,
-    ) -> Result<(), String> {
-        let sequence = parse_sequence(keys)?;
+        let leader = (mode == KeymapMode::Normal).then_some(self.leader);
+        let (sequence, uses_leader) = parse_sequence(keys, leader)?;
         if matches!(mode, KeymapMode::Command | KeymapMode::Search)
             && sequence.iter().any(|&key| prompt_key(key).is_some())
         {
@@ -332,9 +351,11 @@ impl Keymap {
                 "key sequence {keys:?} conflicts with a built-in mapping"
             ));
         }
-        if self.bindings.iter().any(|binding| {
-            binding.mode == mode && binding.keys == sequence && (is_default || !binding.is_default)
-        }) {
+        if self
+            .bindings
+            .iter()
+            .any(|binding| binding.mode == mode && binding.keys == sequence)
+        {
             return Err(format!(
                 "key sequence {keys:?} conflicts with a registered mapping"
             ));
@@ -344,13 +365,34 @@ impl Keymap {
             keys: sequence,
             id,
             _description: desc,
-            is_default,
         });
+        self.leader_locked |= uses_leader;
         Ok(())
     }
 
-    fn find(&self, mode: KeymapMode, keys: &[KeyEvent]) -> KeyMatch {
+    fn find(&self, mode: KeymapMode, keys: &[KeyEvent], character_find: bool) -> KeyMatch {
         let mut matched = KeyMatch::default();
+        if character_find
+            && let Some(direction) = keys.first().copied().and_then(character_find_direction)
+        {
+            match keys {
+                [_] => matched.prefix = true,
+                [_, key] => {
+                    let chord = Chord::from(*key);
+                    if let Char(target) = chord.code
+                        && key.kind == KeyEventKind::Press
+                        && chord.unmodified()
+                        && !target.is_control()
+                    {
+                        matched.action = Some(InputAction::Builtin(Action::FindCharacter {
+                            direction,
+                            target,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
         if matches!(mode, KeymapMode::Normal | KeymapMode::Visual) {
             let (builtins, additions) = match mode {
                 KeymapMode::Visual => (VISUAL_BINDINGS, MARKDOWN_VISUAL_BINDINGS),
@@ -471,7 +513,7 @@ impl Input {
         keymap: &Keymap,
         now: Instant,
     ) -> Option<Dispatch> {
-        self.dispatch_body_at(key, mode, help_open, keymap, now)
+        self.dispatch_body_at(key, mode, help_open, false, keymap, now)
     }
 
     pub(crate) fn dispatch_body(
@@ -479,9 +521,10 @@ impl Input {
         key: KeyEvent,
         mode: Mode,
         help_open: bool,
+        comparing: bool,
         keymap: &Keymap,
     ) -> Option<Dispatch> {
-        self.dispatch_body_at(key, mode, help_open, keymap, Instant::now())
+        self.dispatch_body_at(key, mode, help_open, comparing, keymap, Instant::now())
     }
 
     fn dispatch_body_at(
@@ -489,6 +532,7 @@ impl Input {
         key: KeyEvent,
         mode: Mode,
         help_open: bool,
+        comparing: bool,
         keymap: &Keymap,
         now: Instant,
     ) -> Option<Dispatch> {
@@ -521,14 +565,32 @@ impl Input {
                 replay: Vec::new(),
             });
         };
-        if let Some(mut dispatch) = self.expire_at(now) {
-            dispatch.replay.push(key);
-            return Some(dispatch);
-        }
+        let character_find = mode == KeymapMode::Normal && !comparing;
         let mut first = Some(key);
         let mut queued = VecDeque::new();
         while let Some(key) = first.take().or_else(|| queued.pop_front()) {
             let repeat = key.kind == KeyEventKind::Repeat;
+            if character_find
+                && (matches!(self.pending.as_slice(), [prefix] if character_find_direction(*prefix).is_some())
+                    || matches!(
+                        self.fallback.as_ref().map(|f| f.dispatch),
+                        Some(InputAction::Builtin(Action::FindCharacter { .. }))
+                    ))
+            {
+                if repeat || matches!(key.code, KeyCode::Modifier(_)) {
+                    continue;
+                }
+                if Chord::from(key).matches_builtin(Chord::plain(Esc)) {
+                    self.pending.clear();
+                    self.fallback = None;
+                    continue;
+                }
+            }
+            if let Some(mut dispatch) = self.expire_at(now) {
+                dispatch.replay.push(key);
+                dispatch.replay.extend(queued);
+                return Some(dispatch);
+            }
             // Holding a prefix key cannot start or complete a sequence.
             if repeat && self.pending.last().copied().map(Chord::from) == Some(Chord::from(key)) {
                 continue;
@@ -537,7 +599,7 @@ impl Input {
             let matched = if repeat && self.pending.len() > 1 {
                 KeyMatch::default()
             } else {
-                keymap.find(mode, &self.pending)
+                keymap.find(mode, &self.pending, character_find)
             };
             if matched.prefix && !repeat {
                 if let Some(dispatch) = matched.action {
@@ -625,17 +687,23 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
 
 // A sequence contains literal Unicode characters and optional Vim-style tokens
 // such as <C-x>, <F2> or <Up>. Use <lt> for a literal opening angle bracket.
-fn parse_sequence(keys: &str) -> Result<Vec<Chord>, String> {
+fn parse_sequence(keys: &str, leader: Option<Chord>) -> Result<(Vec<Chord>, bool), String> {
     let mut remaining = keys.chars();
     let mut sequence = Vec::new();
+    let mut uses_leader = false;
     while let Some(ch) = remaining.next() {
         if ch == '<' {
             let rest = remaining.as_str();
             let (token, rest) = rest
                 .split_once('>')
                 .ok_or_else(|| format!("unclosed key token in {keys:?}"))?;
-            sequence
-                .push(parse_token(token).ok_or_else(|| format!("invalid key token <{token}>"))?);
+            let chord = if token.eq_ignore_ascii_case("Leader") {
+                uses_leader = true;
+                leader.ok_or("<Leader> is only available in Normal mappings")?
+            } else {
+                parse_token(token).ok_or_else(|| format!("invalid key token <{token}>"))?
+            };
+            sequence.push(chord);
             remaining = rest.chars();
         } else if ch.is_control() {
             return Err(format!(
@@ -648,7 +716,7 @@ fn parse_sequence(keys: &str) -> Result<Vec<Chord>, String> {
     if sequence.is_empty() {
         return Err("key sequence must not be empty".to_owned());
     }
-    Ok(sequence)
+    Ok((sequence, uses_leader))
 }
 
 fn parse_token(mut token: &str) -> Option<Chord> {
@@ -745,6 +813,204 @@ pub fn plugin_key(key: KeyEvent) -> Option<PluginKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn character_find_waits_without_deadline_for_a_printable_press() {
+        let mut input = Input::default();
+        let map = Keymap::default();
+        let now = Instant::now();
+        let later = now + SEQUENCE_TIMEOUT * 2;
+        let f = KeyEvent::new(Char('f'), KeyModifiers::NONE);
+        let shifted_f = KeyEvent::new(Char('F'), KeyModifiers::SHIFT);
+        let space = KeyEvent::new(Char(' '), KeyModifiers::NONE);
+        let japanese = KeyEvent::new(Char('太'), KeyModifiers::NONE);
+        for (prefix, key, direction, target) in [
+            (f, f, Direction::Forward, 'f'),
+            (shifted_f, japanese, Direction::Backward, '太'),
+            (f, space, Direction::Forward, ' '),
+        ] {
+            assert_eq!(
+                input.dispatch_at(prefix, Mode::Normal, false, &map, now),
+                None
+            );
+            assert_eq!(input.expire_at(later), None);
+            assert_eq!(
+                input
+                    .dispatch_at(key, Mode::Normal, false, &map, later)
+                    .map(|dispatch| dispatch.action),
+                Some(InputAction::Builtin(Action::FindCharacter {
+                    direction,
+                    target
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn character_find_ignores_nonpress_and_modifier_events_but_retries_unmapped_arguments() {
+        use crossterm::event::ModifierKeyCode;
+
+        let mut input = Input::default();
+        let map = Keymap::default();
+        let now = Instant::now();
+        let f = KeyEvent::new(Char('f'), KeyModifiers::NONE);
+        let dispatch = |input: &mut Input, key| {
+            input
+                .dispatch_at(key, Mode::Normal, false, &map, now)
+                .map(|dispatch| dispatch.action)
+        };
+        let repeat = KeyEvent::new_with_kind(Char('j'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(dispatch(&mut input, f), None);
+        for key in [
+            repeat,
+            KeyEvent::new_with_kind(Char('f'), KeyModifiers::NONE, KeyEventKind::Release),
+            KeyEvent::new(
+                KeyCode::Modifier(ModifierKeyCode::LeftShift),
+                KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(dispatch(&mut input, key), None);
+        }
+        assert_eq!(
+            dispatch(&mut input, f),
+            Some(InputAction::Builtin(Action::FindCharacter {
+                direction: Direction::Forward,
+                target: 'f',
+            }))
+        );
+        assert_eq!(dispatch(&mut input, f), None);
+        assert_eq!(
+            dispatch(&mut input, KeyEvent::new(Down, KeyModifiers::NONE)),
+            Some(InputAction::Builtin(Action::Move(Motion::LineDown)))
+        );
+        assert_eq!(
+            dispatch(&mut input, KeyEvent::new(Char('l'), KeyModifiers::NONE)),
+            Some(InputAction::Builtin(Action::Move(Motion::CharacterRight)))
+        );
+        assert_eq!(
+            dispatch(
+                &mut input,
+                KeyEvent {
+                    kind: KeyEventKind::Repeat,
+                    ..f
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            dispatch(&mut input, KeyEvent::new(Char('l'), KeyModifiers::NONE)),
+            Some(InputAction::Builtin(Action::Move(Motion::CharacterRight)))
+        );
+    }
+
+    #[test]
+    fn character_find_cancels_on_escape_and_does_not_leak_into_other_modes() {
+        let mut input = Input::default();
+        let map = Keymap::default();
+        let now = Instant::now();
+        let mut dispatch = |code, mode| {
+            input
+                .dispatch_at(
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    mode,
+                    false,
+                    &map,
+                    now,
+                )
+                .map(|dispatch| dispatch.action)
+        };
+        assert_eq!(dispatch(Char('f'), Mode::Normal), None);
+        assert_eq!(dispatch(Esc, Mode::Normal), None);
+        assert_eq!(
+            dispatch(Char('l'), Mode::Normal),
+            Some(InputAction::Builtin(Action::Move(Motion::CharacterRight)))
+        );
+        assert_eq!(dispatch(Char('f'), Mode::Normal), None);
+        assert_eq!(
+            dispatch(Char('l'), Mode::Visual),
+            Some(InputAction::Builtin(Action::Move(Motion::CharacterRight)))
+        );
+        assert_eq!(
+            dispatch(Char('l'), Mode::Normal),
+            Some(InputAction::Builtin(Action::Move(Motion::CharacterRight)))
+        );
+        assert_eq!(dispatch(Char('f'), Mode::Visual), None);
+        assert_eq!(
+            dispatch(Char('l'), Mode::Visual),
+            Some(InputAction::Builtin(Action::Move(Motion::CharacterRight)))
+        );
+        for mode in [
+            Mode::Insert,
+            Mode::Command,
+            Mode::Search(Direction::Forward),
+        ] {
+            assert_eq!(
+                dispatch(Char('f'), mode),
+                Some(InputAction::Builtin(Action::Insert('f')))
+            );
+        }
+    }
+
+    #[test]
+    fn character_find_shares_exact_and_prefix_matches_with_lua() -> Result<(), String> {
+        let mut input = Input::default();
+        let mut map = Keymap::default();
+        map.register(KeymapMode::Normal, "ff", 2, None)?;
+        map.register(KeymapMode::Normal, "fax", 3, None)?;
+        map.register(KeymapMode::Normal, "f<Up>", 4, None)?;
+        let now = Instant::now();
+        let find = InputAction::Builtin(Action::FindCharacter {
+            direction: Direction::Forward,
+            target: 'a',
+        });
+        let dispatch = |input: &mut Input, code| {
+            input.dispatch_at(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                Mode::Normal,
+                false,
+                &map,
+                now,
+            )
+        };
+        assert_eq!(dispatch(&mut input, Char('f')), None);
+        assert_eq!(
+            dispatch(&mut input, Char('f')).map(|d| d.action),
+            Some(InputAction::Lua(2))
+        );
+        assert_eq!(dispatch(&mut input, Char('f')), None);
+        assert_eq!(
+            dispatch(&mut input, Up).map(|d| d.action),
+            Some(InputAction::Lua(4))
+        );
+        for end in [Some(Char('x')), Some(Down), Some(Esc), None] {
+            assert_eq!(dispatch(&mut input, Char('f')), None);
+            assert_eq!(dispatch(&mut input, Char('a')), None);
+            assert_eq!(input.expire_at(now + SEQUENCE_TIMEOUT / 2), None);
+            match end {
+                Some(Char('x')) => assert_eq!(
+                    dispatch(&mut input, Char('x')).map(|d| d.action),
+                    Some(InputAction::Lua(3))
+                ),
+                Some(Down) => assert_eq!(
+                    dispatch(&mut input, Down),
+                    Some(Dispatch {
+                        action: find,
+                        replay: vec![KeyEvent::new(Down, KeyModifiers::NONE)],
+                    })
+                ),
+                Some(Esc) => {
+                    assert_eq!(dispatch(&mut input, Esc), None);
+                    assert_eq!(input.expire_at(now + SEQUENCE_TIMEOUT), None);
+                }
+                None => assert_eq!(
+                    input.expire_at(now + SEQUENCE_TIMEOUT).map(|d| d.action),
+                    Some(find)
+                ),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn double_g_requires_consecutive_presses() {
@@ -883,7 +1149,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         input
-                            .dispatch_body(key, mode, false, &keymap)
+                            .dispatch(key, mode, false, &keymap)
                             .map(|dispatch| dispatch.action),
                         expected.map(InputAction::Builtin),
                         "{ch}, {modifiers:?}, {mode:?}"
@@ -913,7 +1179,7 @@ mod tests {
             ] {
                 assert_eq!(
                     Input::default()
-                        .dispatch_body(key, mode, false, &keymap)
+                        .dispatch(key, mode, false, &keymap)
                         .map(|dispatch| dispatch.action),
                     expected.map(InputAction::Builtin),
                     "{ch}, {mode:?}",
@@ -1013,7 +1279,7 @@ mod tests {
         ] {
             assert_eq!(
                 Input::default()
-                    .dispatch_body(key, mode, false, &map)
+                    .dispatch(key, mode, false, &map)
                     .map(|d| d.action),
                 expected.map(InputAction::Builtin),
                 "{mode:?}"
@@ -1065,7 +1331,7 @@ mod tests {
         ] {
             assert_eq!(
                 input
-                    .dispatch_body(
+                    .dispatch(
                         KeyEvent::new(Char(ch), KeyModifiers::SHIFT),
                         mode,
                         false,

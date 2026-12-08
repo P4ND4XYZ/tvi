@@ -1,6 +1,14 @@
 use std::{cell::Cell, fs, io};
 
-use crate::ui::float::Floats;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::{
+    app::Mode,
+    ui::{
+        float::Floats,
+        input::{Input, InputAction},
+    },
+};
 
 use super::*;
 
@@ -431,7 +439,7 @@ fn colorscheme_validates_atomically_and_replaces_overrides() -> mlua::Result<()>
     use crate::colorscheme::Group;
     use ratatui::style::{Color, Modifier, Style};
 
-    let (runtime, diagnostic) = Runtime::with_defaults(Rc::new(TestHost::default()));
+    let (runtime, diagnostic) = Runtime::unconfigured(Rc::new(TestHost::default()));
     assert_eq!(diagnostic, None);
     runtime
         .lua
@@ -504,7 +512,7 @@ fn plugin_tests() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn leave_visual_reports_a_closed_view_as_a_lua_error() -> mlua::Result<()> {
     let host = Rc::new(TestHost::default());
-    let (runtime, diagnostic) = Runtime::with_defaults(host.clone());
+    let (runtime, diagnostic) = Runtime::unconfigured(host.clone());
     assert_eq!(diagnostic, None);
     runtime
         .lua
@@ -526,7 +534,7 @@ fn leave_visual_reports_a_closed_view_as_a_lua_error() -> mlua::Result<()> {
 fn overlay_handles_are_independent_of_the_float_and_expire_on_close() -> mlua::Result<()> {
     use ratatui::layout::Rect;
 
-    let (runtime, diagnostic) = Runtime::with_defaults(Rc::new(TestHost::default()));
+    let (runtime, diagnostic) = Runtime::unconfigured(Rc::new(TestHost::default()));
     assert_eq!(diagnostic, None);
     runtime
         .lua
@@ -578,7 +586,7 @@ fn overlay_handles_are_independent_of_the_float_and_expire_on_close() -> mlua::R
 
 #[test]
 fn json_structures_round_trip_and_invalid_values_are_rejected() -> mlua::Result<()> {
-    let (runtime, diagnostic) = Runtime::with_defaults(Rc::new(TestHost::default()));
+    let (runtime, diagnostic) = Runtime::unconfigured(Rc::new(TestHost::default()));
     assert_eq!(diagnostic, None);
     let (wire, encoded): (String, String) = runtime
         .lua
@@ -608,6 +616,140 @@ fn json_structures_round_trip_and_invalid_values_are_rejected() -> mlua::Result<
     Ok(())
 }
 
+fn normal_mapping(runtime: &Runtime, keys: &[KeyCode]) -> Option<u64> {
+    let keymap = runtime.keymap();
+    let mut input = Input::default();
+    let (last, prefixes) = keys
+        .split_last()
+        .expect("mapping must have at least one key");
+    for &prefix in prefixes {
+        assert_eq!(
+            input.dispatch(
+                KeyEvent::new(prefix, KeyModifiers::NONE),
+                Mode::Normal,
+                false,
+                &keymap
+            ),
+            None
+        );
+    }
+    input
+        .dispatch(
+            KeyEvent::new(*last, KeyModifiers::NONE),
+            Mode::Normal,
+            false,
+            &keymap,
+        )
+        .map(|dispatch| match dispatch.action {
+            InputAction::Lua(id) => id,
+            action => panic!("expected a Normal Lua mapping, got {action:?}"),
+        })
+}
+
+#[test]
+fn default_leader_expands_to_space_at_each_token() -> Result<(), Box<dyn std::error::Error>> {
+    use KeyCode::Char;
+
+    let config = Scratch::new()?;
+    let init = config.init(
+        r#"
+        assert(package.loaded["plugins.files"] == nil)
+        local map = tvi.keymap
+        map.set("normal", "z<Leader><Leader>x", function() tvi.ui.notify("space") end)
+        local ok, err = pcall(map.set_leader, "<F3>")
+        assert(not ok and tostring(err):find("already used", 1, true))
+        "#,
+    )?;
+    let host = Rc::new(TestHost::default());
+    let (runtime, diagnostic) = Runtime::load_from(host.clone(), Some(init));
+    assert_eq!(diagnostic, None);
+    let id = normal_mapping(&runtime, &[Char('z'), Char(' '), Char(' '), Char('x')])
+        .ok_or("expected the Space leader mapping")?;
+    runtime.run_mapping(id)?;
+    assert_eq!(host.notices.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn failed_leader_registrations_do_not_lock_and_expanded_keys_conflict()
+-> Result<(), Box<dyn std::error::Error>> {
+    use KeyCode::{Char, F};
+
+    let config = Scratch::new()?;
+    let init = config.init(
+        r#"
+        local map = tvi.keymap
+        local function action() end
+        local function rejects(mode, keys, reason)
+            local ok, err = pcall(map.set, mode, keys, action)
+            assert(not ok and tostring(err):find(reason, 1, true), tostring(err))
+        end
+        map.set("normal", "<Space>x", action)
+        rejects("normal", "<Leader>x", "registered mapping")
+        map.set_leader("g")
+        rejects("normal", "<Leader>g", "built-in mapping")
+        for _, mode in ipairs({ "visual", "command", "search" }) do
+            rejects(mode, "<Leader>x", "only available in Normal")
+        end
+        assert(not pcall(map.set, "normal", "<Leader><Invalid>", action))
+        map.set_leader("<F3>")
+        map.set("normal", "<Leader>x", action)
+        rejects("normal", "<F3>x", "registered mapping")
+        "#,
+    )?;
+    let (runtime, diagnostic) = Runtime::load_from(Rc::new(TestHost::default()), Some(init));
+    assert_eq!(diagnostic, None);
+    assert!(normal_mapping(&runtime, &[F(3), Char('x')]).is_some());
+    assert!(normal_mapping(&runtime, &[Char(' '), Char('x')]).is_some());
+    Ok(())
+}
+
+#[test]
+fn set_leader_rejects_invalid_keys_without_changing_the_previous_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = Scratch::new()?;
+    let init = config.init(
+        r#"
+        local map = tvi.keymap
+        map.set_leader("<F3>")
+        for _, key in ipairs({
+            "", "xy", "<F2><Up>", "<Esc>", "<S-Esc>", "f", "F", "<S-f>",
+            "<Bogus>", "<Up", "<Leader>", string.char(255), 7, false, {}
+        }) do
+            assert(not pcall(map.set_leader, key), tostring(key))
+        end
+        assert(not pcall(map.set_leader))
+        map.set("normal", "<Leader>x", function() end)
+        "#,
+    )?;
+    let (runtime, diagnostic) = Runtime::load_from(Rc::new(TestHost::default()), Some(init));
+    assert_eq!(diagnostic, None);
+    assert!(normal_mapping(&runtime, &[KeyCode::F(3), KeyCode::Char('x')]).is_some());
+    Ok(())
+}
+
+#[test]
+fn set_leader_is_unavailable_from_a_post_startup_callback_even_if_unlocked()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = Scratch::new()?;
+    let init = config.init(
+        r#"
+        local map = tvi.keymap
+        map.set("normal", "<F2>", function()
+            local ok, err = pcall(map.set_leader, "<F3>")
+            assert(not ok and tostring(err):find("only available during configuration", 1, true))
+            map.set("normal", "<Leader>x", function() end)
+        end)
+        "#,
+    )?;
+    let (runtime, diagnostic) = Runtime::load_from(Rc::new(TestHost::default()), Some(init));
+    assert_eq!(diagnostic, None);
+    let id = normal_mapping(&runtime, &[KeyCode::F(2)]).ok_or("expected F2 mapping")?;
+    runtime.run_mapping(id)?;
+    assert!(normal_mapping(&runtime, &[KeyCode::Char(' '), KeyCode::Char('x')]).is_some());
+    Ok(())
+}
+
 #[test]
 fn config_relative_module_can_register_a_mapping_that_uses_a_captured_view()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -616,6 +758,7 @@ fn config_relative_module_can_register_a_mapping_that_uses_a_captured_view()
     fs::write(
         config.0.join("modules/action.lua"),
         r#"
+        tvi.keymap.set_leader("<F3>")
         local view = tvi.ui.current_view()
         return function()
             local path = assert(view:document():resolve_link(1))
@@ -626,7 +769,7 @@ fn config_relative_module_can_register_a_mapping_that_uses_a_captured_view()
     let init = config.init(
         r#"
         local action = require("modules.action")
-        tvi.keymap.set("normal", "gl", action)
+        tvi.keymap.set("normal", "<Leader>z", action)
         "#,
     )?;
     let host = Rc::new(TestHost::default());
@@ -634,7 +777,9 @@ fn config_relative_module_can_register_a_mapping_that_uses_a_captured_view()
     let (runtime, diagnostic) = Runtime::load_from(host.clone(), Some(init));
     assert_eq!(diagnostic, None);
     host.view.set(17);
-    runtime.run_mapping(1)?;
+    let id = normal_mapping(&runtime, &[KeyCode::F(3), KeyCode::Char('z')])
+        .ok_or("expected the configured leader mapping")?;
+    runtime.run_mapping(id)?;
     assert_eq!(
         &*host.opened_files.borrow(),
         &[(0, std::env::temp_dir().join("resolved.md"))]
@@ -649,7 +794,8 @@ fn broken_config_closes_its_float_and_discards_partial_mappings()
     let init = config.init(
         r#"
         local view = tvi.ui.current_view()
-        tvi.keymap.set("normal", "gl", function() error("discard me") end)
+        tvi.keymap.set_leader("<F3>")
+        tvi.keymap.set("normal", "<Leader>z", function() error("discard me") end)
         view:open_float({})
         finalizer = setmetatable({}, { __gc = function() view:open_float({}) end })
         tvi.keymap.set("normal", "gg", function() end)
@@ -662,9 +808,19 @@ fn broken_config_closes_its_float_and_discards_partial_mappings()
     assert!(diagnostic.contains("built-in mapping"));
     assert_eq!(host.floats.borrow().active(), None);
     assert_eq!(
-        runtime.run_mapping(1).err().as_deref(),
-        Some("key mapping has expired")
+        normal_mapping(&runtime, &[KeyCode::F(3), KeyCode::Char('z')]),
+        None
     );
+    runtime
+        .lua
+        .load(
+            r#"
+        assert(package.loaded["plugins.files"] == nil)
+        tvi.keymap.set("normal", "<Leader>z", function() end)
+        "#,
+        )
+        .exec()?;
+    assert!(normal_mapping(&runtime, &[KeyCode::Char(' '), KeyCode::Char('z')]).is_some());
     Ok(())
 }
 
@@ -684,9 +840,11 @@ fn startup_and_callback_diagnostics_show_the_reason_before_source_details()
         config.init("tvi.keymap.set('normal', 'gl', function() error('mapping problem') end)")?;
     let (runtime, diagnostic) = Runtime::load_from(host, Some(init));
     assert_eq!(diagnostic, None);
+    let id = normal_mapping(&runtime, &[KeyCode::Char('g'), KeyCode::Char('l')])
+        .ok_or("expected gl mapping")?;
     assert_eq!(
         runtime
-            .run_mapping(1)
+            .run_mapping(id)
             .err()
             .as_deref()
             .and_then(|text| text.lines().next()),

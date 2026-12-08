@@ -513,6 +513,7 @@ mod windows {
                 KeyCode::Char('l' | 'L') => 1,
                 KeyCode::Char('o' | 'O') => 2,
                 KeyCode::Char('d' | 'D') => 4,
+                KeyCode::Char('f' | 'F') => 8,
                 _ => return input,
             };
             if key.kind == KeyEventKind::Release {
@@ -1175,12 +1176,18 @@ mod windows {
 
         #[test]
         fn native_tracked_keys_require_release_between_presses() {
-            for ch in ['l', 'o', 'd'] {
+            for (ch, modifiers) in [
+                ('l', KeyModifiers::NONE),
+                ('o', KeyModifiers::NONE),
+                ('d', KeyModifiers::NONE),
+                ('f', KeyModifiers::NONE),
+                ('F', KeyModifiers::SHIFT),
+            ] {
                 let mut keys = NativeRepeats::default();
                 let mut classify = |kind| {
                     let input = BufferedInput::Event(Event::Key(KeyEvent::new_with_kind(
                         KeyCode::Char(ch),
-                        KeyModifiers::NONE,
+                        modifiers,
                         kind,
                     )));
                     match keys.classify(input) {
@@ -1188,10 +1195,14 @@ mod windows {
                         _ => panic!("expected classified key"),
                     }
                 };
-                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
-                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Repeat);
-                assert_eq!(classify(KeyEventKind::Release), KeyEventKind::Release);
-                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press);
+                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press, "{ch}");
+                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Repeat, "{ch}");
+                assert_eq!(
+                    classify(KeyEventKind::Release),
+                    KeyEventKind::Release,
+                    "{ch}"
+                );
+                assert_eq!(classify(KeyEventKind::Press), KeyEventKind::Press, "{ch}");
             }
         }
 

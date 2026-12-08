@@ -12,7 +12,23 @@ tviの[Lua設定](../docs/features/lua.md#起動時の設定)から読み込む�
 
 ## ファイル選択
 
-同梱の [files.lua](files.lua) はNORMALモードの `ff` で開きます。`fd` または `fdfind` が必要です。候補は拡張子が `.md` のファイルです。文字入力で候補を絞り、`Ctrl-n` / `Ctrl-p` で選び、`Enter` で開きます。開けなければ候補を残し、`Esc` で閉じます。
+[files.lua](files.lua) はtvi本体に組み込まれておらず、自動では読み込まれません。使う場合は `init.lua` と同じディレクトリの `plugins/files.lua` にコピーし、`init.lua` に次のように書きます。ファイル選択に既定のキー割り当てはなく、読み込むだけではキーも登録されません。
+
+```lua
+local files = require("plugins.files")
+tvi.keymap.set("normal", "<Leader>ff", files.open, { desc = "ファイル選択を開く" })
+```
+
+この例では、[リーダーキー](../docs/features/lua.md#公開api)が既定のままならNORMALで `Space`、`f`、`f` の順に押して開きます。
+
+`fd` または `fdfind` が必要です。候補は拡張子が `.md` のファイルです。
+
+| キー | 動作 |
+|---|---|
+| 文字入力 / `Backspace` | 候補を絞り込む |
+| `Ctrl-n` / `Ctrl-p` | 次／前の候補を選ぶ |
+| `Enter` | 選んだファイルを同じビューで開く。開けなければ候補を残す |
+| `Esc` | ファイル選択を閉じる |
 
 ## リンク一覧
 

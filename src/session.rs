@@ -75,7 +75,7 @@ struct DrawnCursor {
 #[derive(Default)]
 struct InputQueue {
     input: Input,
-    input_document: Option<(u64, u64)>,
+    input_context: Option<(u64, u64, bool)>,
     replay: VecDeque<KeyEvent>,
     resize_paste: Option<String>,
     undecided_key: Option<Instant>,
@@ -1530,17 +1530,23 @@ impl InputQueue {
 
         let dispatch = {
             let app = &session.borrow().app;
-            let document = (app.document_id(), app.display_epoch());
-            // A pending sequence (in particular dd) must target the same
-            // document version even if auto-reload kept the same mode.
-            if self.input_document != Some(document) {
+            let comparing = app.comparison().is_some();
+            let context = (app.document_id(), app.display_epoch(), comparing);
+            // A pending sequence must target the same document version and
+            // presentation, even if the mode did not change.
+            if self.input_context != Some(context) {
                 self.input.reset();
                 self.undecided_key = None;
-                self.input_document = Some(document);
+                self.input_context = Some(context);
             }
             if let Some(key) = key {
-                self.input
-                    .dispatch_body(key, app.mode(), app.help_open(), &runtime.keymap())
+                self.input.dispatch_body(
+                    key,
+                    app.mode(),
+                    app.help_open(),
+                    comparing,
+                    &runtime.keymap(),
+                )
             } else {
                 self.input.expire()
             }
@@ -2380,11 +2386,22 @@ mod tests {
         let session = Rc::new(RefCell::new(Session::new(read_document(&source)?)));
         let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
         assert_eq!(diagnostic, None);
+        let mut keys = InputQueue::default();
+        let mut invoke = |number| {
+            assert!(keys.dispatch(
+                Some(KeyEvent::new(KeyCode::F(number), KeyModifiers::NONE)),
+                &session,
+                &runtime,
+                &[],
+                "",
+            ));
+            assert_eq!(session.borrow().app.notice(), None);
+        };
         session.open_file(BODY_VIEW, &second)?;
-        runtime.run_mapping(1)?;
+        invoke(2);
         session.borrow_mut().app.apply(Action::JumpBack, &[], "");
-        runtime.run_mapping(1)?;
-        runtime.run_mapping(2)?;
+        invoke(2);
+        invoke(3);
         Ok(())
     }
 
@@ -2752,11 +2769,13 @@ mod tests {
     }
 
     #[test]
-    fn lua_notify_changes_only_notice_and_user_ff_overrides_default() -> Result<(), Box<dyn Error>>
-    {
+    fn user_ff_takes_precedence_over_character_find_and_only_changes_notice()
+    -> Result<(), Box<dyn Error>> {
+        use ratatui::{Terminal, backend::TestBackend};
+
         let scratch = Scratch::new()?;
         let source = scratch.0.join("source.md");
-        fs::write(&source, "# Source")?;
+        fs::write(&source, "first f")?;
         let init = scratch.init(
             r#"
             local view = tvi.ui.current_view()
@@ -2774,15 +2793,79 @@ mod tests {
         let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
         assert_eq!(diagnostic, None);
         let id = session.borrow().app.document_id();
+        let prepared = session.borrow_mut().display();
+        let layout = Layout::at_width(&prepared.document, 20);
+        let mut terminal = Terminal::new(TestBackend::new(20, 5))?;
+        terminal.draw(|frame| session.borrow_mut().draw(frame, &layout, &runtime))?;
+        let cursor = session
+            .borrow()
+            .app
+            .cursor_source()
+            .ok_or("expected cursor")?;
         let mut keys = InputQueue::default();
         let f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
-        assert!(!keys.dispatch(Some(f), &session, &runtime, &[], ""));
-        assert!(keys.dispatch(Some(f), &session, &runtime, &[], ""));
+        assert!(!keys.dispatch(Some(f), &session, &runtime, &layout, ""));
+        assert!(keys.dispatch(Some(f), &session, &runtime, &layout, ""));
         let session = session.borrow();
         assert_eq!(session.app.notice(), Some("sample notice"));
+        assert_eq!(session.app.cursor_source(), Some(cursor));
         assert_eq!(session.app.mode(), Mode::Normal);
         assert_eq!(session.app.document_id(), id);
         assert_eq!(session.floats.active(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_disables_character_find_without_disabling_lua_mappings()
+    -> Result<(), Box<dyn Error>> {
+        use crate::markdown::diff::Document as SemanticDocument;
+        use KeyCode::Char;
+
+        let scratch = Scratch::new()?;
+        let init = scratch
+            .init(r#"tvi.keymap.set("normal", "fz", function() tvi.ui.notify("lua fz") end)"#)?;
+        let base = "old";
+        let work = "new";
+        let document = document_from_markdown(&scratch.0.join("work.md"), work.into());
+        let session = Rc::new(RefCell::new(Session::new(document)));
+        let (runtime, diagnostic) = Runtime::load_from(session.clone(), Some(init));
+        assert_eq!(diagnostic, None);
+        let mut keys = InputQueue::default();
+        let mut send = |ch| {
+            keys.dispatch(
+                Some(KeyEvent::new(Char(ch), KeyModifiers::NONE)),
+                &session,
+                &runtime,
+                &[],
+                "",
+            )
+        };
+
+        // Do not carry a pending ordinary find into an installed comparison.
+        assert!(!send('f'));
+        {
+            let app = &mut session.borrow_mut().app;
+            let generation = (app.document_id(), app.display_epoch());
+            let snapshot = Arc::new(DiffSnapshot {
+                base: DiffSnapshot::render_base(base),
+                difference: SemanticDocument::parse(base).compare(&SemanticDocument::parse(work)),
+            });
+            assert!(app.install_comparison(generation, snapshot));
+        }
+        assert!(!send('z'));
+
+        for prefix in ['f', 'F'] {
+            assert!(!send(prefix));
+            assert!(send('/'));
+            assert_eq!(
+                session.borrow().app.mode(),
+                Mode::Search(Direction::Forward)
+            );
+            session.borrow_mut().app.apply(Action::Cancel, &[], "");
+        }
+        assert!(!send('f'));
+        assert!(send('z'));
+        assert_eq!(session.borrow().app.notice(), Some("lua fz"));
         Ok(())
     }
 

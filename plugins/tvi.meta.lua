@@ -17,7 +17,8 @@
 ---@field desc? string キー一覧に表示する操作の説明。
 
 ---@class Tvi.KeymapApi
----@field set fun(mode: Tvi.KeymapNonVisualMode, keys: string, callback: fun(), opts?: Tvi.KeymapOptions) | fun(mode: "visual", keys: string, callback: fun(path: string, range: Tvi.VisualRange), opts?: Tvi.KeymapOptions) モード別にキーを登録します。VISUALではUTF-8絶対パスと元ファイル順の選択範囲を渡します。
+---@field set fun(mode: Tvi.KeymapNonVisualMode, keys: string, callback: fun(), opts?: Tvi.KeymapOptions) | fun(mode: "visual", keys: string, callback: fun(path: string, range: Tvi.VisualRange), opts?: Tvi.KeymapOptions) NORMALの <Leader> は登録時に展開し、重複を判定します。VISUALではUTF-8絶対パスと元ファイル順の選択範囲を渡します。
+---@field set_leader fun(key: string) NORMALの <Leader> を既存のキー表記の1キーで設定します。既定は <Space>。Esc と無修飾の f・F は指定できません。init.lua の読み込み中、最初の <Leader> を含む登録が成功する前に設定します。
 
 ---@alias Tvi.DocumentType "md"
 

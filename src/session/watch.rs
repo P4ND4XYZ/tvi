@@ -282,6 +282,7 @@ mod tests {
         app::{Action, Direction, ViewAnchor},
         lua::Runtime,
     };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::{cell::RefCell, rc::Rc};
     use std::{error::Error, thread};
 
@@ -418,7 +419,14 @@ mod tests {
         Reload::default()
             .read(&mut session.borrow_mut())
             .map_err(|_| io::Error::other("reload failed"))?;
-        runtime.run_mapping(1)?;
+        let key = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        let dispatch = crate::ui::input::Input::default()
+            .dispatch(key, crate::app::Mode::Normal, false, &runtime.keymap())
+            .ok_or("expected a mapping for F2")?;
+        let crate::ui::input::InputAction::Lua(id) = dispatch.action else {
+            return Err("expected a Lua mapping for F2".into());
+        };
+        runtime.run_mapping(id)?;
         Ok(())
     }
 

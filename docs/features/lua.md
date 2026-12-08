@@ -20,6 +20,7 @@ Luaでtviを設定し、キーの割り当て、コマンド、本文ビュー�
 | API | 動作 |
 |---|---|
 | `tvi.keymap.set(mode, keys, callback, opts)` | モード別にキーを登録する。`opts.desc` は操作の説明 |
+| `tvi.keymap.set_leader(key)` | NORMALのキーマップで使うリーダーキーを設定する |
 | `tvi.command.add(name, callback, opts?)` | COMMANDモードから実行する[コマンドを登録する](#コマンドの登録) |
 | `tvi.colorscheme.set(styles)` | [カラースキーム](colorscheme.md)全体を置き換える |
 | `tvi.ui.current_view()` | フロートではなく現在の本文ビューを取得する |
@@ -43,6 +44,10 @@ Luaでtviを設定し、キーの割り当て、コマンド、本文ビュー�
 キー列が操作に一致しても、より長いキー列の先頭なら、次のキーを最大300ミリ秒待ちます。
 COMMANDとSEARCHでは文字入力・編集・確定・キャンセル用のキーを変更せず、未使用のショートカットを登録できます。
 修飾キーや特殊キーは `<C-x>`（Ctrl-x）、`<F2>` のように書きます。`<` 自体を割り当てる場合は `<lt>` と書きます。
+
+NORMALのキー列には `<Leader>` を使えます。既定は `<Space>` です。変更する場合は、最初の `<Leader>` を含む登録が成功する前に、`init.lua` の読み込み中に `tvi.keymap.set_leader(key)` を呼び出します。既存のキー表記で1キーを指定し、`Esc` と無修飾の `f`・`F` は指定できません。重複は登録時に `<Leader>` を実際のキーへ展開してから判定します。
+
+Markdown本文での[同じ表示行の文字への移動](navigation.md#同じ表示行の文字への移動)よりも、同じキー列に利用者が登録したNORMALのキーマップを優先します。
 
 取得したビューハンドルはフォーカスが移っても対象が変わりません。`open_file` は失敗しても文書や閲覧履歴を変更せず、フロートも閉じません。
 未保存の変更がある場合、`open_file` と `open_vcs_diff` は `false, err` を返します。[離脱・差分表示の拒否](editing.md#保存と終了と再読み込み)を参照してください。

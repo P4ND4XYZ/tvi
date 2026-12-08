@@ -65,6 +65,7 @@ pub enum Motion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Move(Motion),
+    FindCharacter { direction: Direction, target: char },
     StartVisual,
     StartVisualLine,
     CopyVisual,
@@ -692,6 +693,11 @@ impl App {
                 {
                     self.place_visible_cursor(grid, motion == Motion::End);
                 }
+            }
+            (Mode::Normal, Action::FindCharacter { direction, target })
+                if self.comparison.is_none() && self.document.markdown().is_some() =>
+            {
+                self.find_row_character(direction, target, rows);
             }
             (Mode::Normal | Mode::Visual, Action::SearchAtCursor(direction))
                 if self.document.markdown().is_some() =>

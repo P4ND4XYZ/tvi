@@ -1,5 +1,5 @@
 use std::{
-    cell::{Ref, RefCell},
+    cell::{Cell, Ref, RefCell},
     io::ErrorKind,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -82,6 +82,7 @@ pub struct Runtime {
 struct State {
     host: Rc<dyn Host>,
     keymap: RefCell<Keymap>,
+    configuring: Cell<bool>,
     commands: RefCell<command::Commands>,
     colorscheme: RefCell<Colorscheme>,
     mappings: RefCell<Vec<RegistryKey>>,
@@ -107,6 +108,7 @@ impl Runtime {
             state: Rc::new(State {
                 host,
                 keymap: RefCell::default(),
+                configuring: Cell::new(false),
                 commands: RefCell::default(),
                 colorscheme: RefCell::default(),
                 mappings: RefCell::default(),
@@ -120,7 +122,7 @@ impl Runtime {
     }
 
     pub(crate) fn load_from(host: Rc<dyn Host>, path: Option<PathBuf>) -> (Self, Option<String>) {
-        let (runtime, error) = Self::with_defaults(Rc::clone(&host));
+        let (runtime, error) = Self::unconfigured(Rc::clone(&host));
         if error.is_some() {
             return (runtime, error);
         }
@@ -166,7 +168,7 @@ impl Runtime {
                     message.push_str(&error);
                 }
                 drop(runtime);
-                let (runtime, fallback_error) = Self::with_defaults(host);
+                let (runtime, fallback_error) = Self::unconfigured(host);
                 if let Some(error) = fallback_error {
                     message.push('\n');
                     message.push_str(&error);
@@ -176,44 +178,22 @@ impl Runtime {
         }
     }
 
-    fn with_defaults(host: Rc<dyn Host>) -> (Self, Option<String>) {
+    fn unconfigured(host: Rc<dyn Host>) -> (Self, Option<String>) {
         let runtime = Self::new(host);
-        if let Err(error) = runtime
-            .install_api()
-            .and_then(|()| runtime.install_defaults())
-        {
-            log_failure("defaults", "continue", &error, None);
+        if let Err(error) = runtime.install_api() {
+            log_failure("api", "continue", &error, None);
             return (runtime, Some(lua_diagnostic(&error, None)));
         }
         (runtime, None)
     }
 
-    fn install_defaults(&self) -> mlua::Result<()> {
-        let files: Table = config::source_chunk(
-            &self.lua,
-            Path::new("plugins/files.lua"),
-            include_bytes!("../plugins/files.lua"),
-        )
-        .eval()?;
-        let callback = self
-            .lua
-            .create_registry_value(files.get::<Function>("open")?)?;
-        let package: Table = self.lua.globals().get("package")?;
-        let loaded: Table = package.get("loaded")?;
-        loaded.set("plugins.files", files)?;
-        self.state
-            .keymap
-            .borrow_mut()
-            .register_default(KeymapMode::Normal, "ff", 0)
-            .map_err(Error::runtime)?;
-        self.state.mappings.borrow_mut().push(callback);
-        Ok(())
-    }
-
     fn configure(&self, path: &Path, source: &[u8]) -> mlua::Result<()> {
         config::install_searcher(&self.lua, path)?;
         let filename = path.file_name().map_or(path, Path::new);
-        config::source_chunk(&self.lua, filename, source).exec()
+        self.state.configuring.set(true);
+        let result = config::source_chunk(&self.lua, filename, source).exec();
+        self.state.configuring.set(false);
+        result
     }
 
     fn install_api(&self) -> mlua::Result<()> {
@@ -256,6 +236,28 @@ impl Runtime {
                     Ok(())
                 },
             )?,
+        )?;
+        let state = Rc::downgrade(&self.state);
+        keymap.set(
+            "set_leader",
+            self.lua.create_function(move |_, key: Value| {
+                let state = live_state(&state)?;
+                if !state.configuring.get() {
+                    return Err(Error::runtime(
+                        "set_leader is only available during configuration",
+                    ));
+                }
+                let Value::String(key) = key else {
+                    return Err(Error::runtime("leader key must be a string"));
+                };
+                let key = key.to_str()?;
+                state
+                    .keymap
+                    .try_borrow_mut()
+                    .map_err(Error::external)?
+                    .set_leader(&key)
+                    .map_err(Error::runtime)
+            })?,
         )?;
         tvi.set("keymap", keymap)?;
         command::install(&self.lua, &tvi, Rc::downgrade(&self.state))?;

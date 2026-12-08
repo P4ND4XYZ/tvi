@@ -2,7 +2,7 @@ mod word;
 
 use crate::markdown::SourceSpan;
 
-use super::{App, Mode, Motion, ViewRows};
+use super::{App, Direction, Mode, Motion, ViewRows};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CursorCell {
@@ -21,7 +21,7 @@ pub(crate) struct CursorCell {
 #[derive(Clone, Copy)]
 struct CursorPoint {
     source: SourceSpan,
-    // Row-edge and word motions can target an exact display cell even
+    // Row-edge, word and find motions can target an exact display cell even
     // when several cells map to one source span (e.g. an expanded tab).
     search_start: Option<usize>,
 }
@@ -147,6 +147,30 @@ impl CursorGrid {
 
     pub(crate) fn in_rows(&self, start: usize, end: usize) -> &[CursorCell] {
         &self.cells[self.row_start(start)..self.row_start(end)]
+    }
+
+    fn find_on_row(
+        &self,
+        index: usize,
+        direction: Direction,
+        target: char,
+        text: &str,
+    ) -> Option<CursorCell> {
+        let row = self.cells[index].row;
+        let mut encoded = [0; 4];
+        let target: &str = target.encode_utf8(&mut encoded);
+        let matches =
+            |cell: &&CursorCell| text.get(cell.search_start..cell.search_end) == Some(target);
+        match direction {
+            Direction::Forward => self.cells[index + 1..self.row_start(row + 1)]
+                .iter()
+                .find(matches),
+            Direction::Backward => self.cells[self.row_start(row)..index]
+                .iter()
+                .rev()
+                .find(matches),
+        }
+        .copied()
     }
 
     fn step(&self, index: usize, motion: Motion, column: &mut Option<usize>) -> Option<CursorCell> {
@@ -369,6 +393,28 @@ impl App {
         true
     }
 
+    pub(super) fn find_row_character(
+        &mut self,
+        direction: Direction,
+        target: char,
+        rows: &impl ViewRows,
+    ) {
+        if self.viewport.height != 0
+            && let Some(grid) = rows.cursor_grid()
+            && let Some(index) = self.cursor.point.and_then(|point| grid.index(point))
+            && let Some(cell) = grid.find_on_row(index, direction, target, rows.body_search_text())
+        {
+            self.cursor.point = Some(CursorPoint {
+                source: cell.source,
+                search_start: Some(cell.search_start),
+            });
+            self.cursor.column = None;
+            self.cursor.follow = true;
+            self.viewport.line_target = None;
+            self.reveal_cursor(cell.row, rows);
+        }
+    }
+
     fn move_source_line(
         &mut self,
         grid: &CursorGrid,
@@ -455,6 +501,110 @@ mod tests {
         let mut app = App::from_test_markdown("test.md".into(), source.into());
         app.reflow(layout, layout.len());
         app
+    }
+
+    #[test]
+    fn character_find_chooses_nearest_exact_match_without_leaving_the_wrapped_row() {
+        use Direction::{Backward, Forward};
+        use std::sync::Arc;
+
+        let source = "xAa太aaxAa";
+        let document = TuiMarkdown.render(source, 7);
+        let formatted = Layout::new(&document);
+        let raw = Layout::from_source(Arc::new(source.to_owned()), 7);
+        for layout in [&formatted, &raw] {
+            let mut app = viewer(source, layout);
+            let grid = layout.cursor_grid().unwrap();
+            for (direction, target, start, left) in [
+                (Forward, 'a', 2, 2),
+                (Forward, 'a', 6, 5),
+                (Forward, 'a', 7, 6),
+                (Forward, 'a', 7, 6),
+                (Backward, 'a', 6, 5),
+                (Backward, '太', 3, 3),
+                (Backward, 'A', 1, 1),
+                (Backward, 'A', 1, 1),
+            ] {
+                app.apply(Action::FindCharacter { direction, target }, layout, "");
+                let cell = app.cursor_cell(grid).unwrap();
+                assert_eq!(
+                    (cell.row, cell.source.start, cell.left),
+                    (0, start, left),
+                    "{direction:?} {target}"
+                );
+            }
+            app.apply(Action::StartVisual, layout, "");
+            app.apply(
+                Action::FindCharacter {
+                    direction: Forward,
+                    target: 'a',
+                },
+                layout,
+                "",
+            );
+            assert_eq!(app.cursor_source().unwrap().start, 1);
+        }
+    }
+
+    #[test]
+    fn character_find_can_land_on_each_space_from_an_expanded_tab() {
+        let source = "`a\tz`";
+        let document = TuiMarkdown.render(source, 20);
+        let layout = Layout::new(&document);
+        let grid = layout.cursor_grid().unwrap();
+        let mut app = viewer(source, &layout);
+        for (direction, left) in [
+            (Direction::Forward, 1),
+            (Direction::Forward, 2),
+            (Direction::Forward, 3),
+            (Direction::Forward, 4),
+            (Direction::Backward, 3),
+        ] {
+            app.apply(
+                Action::FindCharacter {
+                    direction,
+                    target: ' ',
+                },
+                &layout,
+                "",
+            );
+            let cell = app.cursor_cell(grid).unwrap();
+            assert_eq!(
+                (cell.left, cell.source.start, cell.source.end),
+                (left, 2, 3)
+            );
+        }
+    }
+
+    #[test]
+    fn character_find_preserves_the_document_search() {
+        let source = "xa ax";
+        let document = TuiMarkdown.render(source, 20);
+        let layout = Layout::new(&document);
+        let mut app = viewer(source, &layout);
+        let text = layout.body_search_text();
+        app.apply(Action::StartSearch(Direction::Forward), &layout, text);
+        app.apply(Action::Insert('x'), &layout, text);
+        app.apply(Action::Submit, &layout, text);
+        assert_eq!(app.search_query(), "x");
+        assert!(app.search_highlights_enabled());
+        let selection = app.search_selection();
+        let (hits, current) = app.highlights();
+        let (hits, current) = (hits.to_vec(), current.cloned());
+        app.apply(Action::Move(Motion::RowStart), &layout, text);
+        app.apply(
+            Action::FindCharacter {
+                direction: Direction::Forward,
+                target: ' ',
+            },
+            &layout,
+            text,
+        );
+        assert_eq!(app.cursor_source().unwrap().start, 2);
+        assert_eq!(app.search_query(), "x");
+        assert!(app.search_highlights_enabled());
+        assert_eq!(app.search_selection(), selection);
+        assert_eq!(app.highlights(), (hits.as_slice(), current.as_ref()));
     }
 
     #[test]

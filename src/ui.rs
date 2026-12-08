@@ -418,6 +418,7 @@ const HELP: &str = "Help (Esc to close)\n\
     w/b  Next/previous word start   W/B  Next/previous whitespace-delimited chunk\n\
     */#  Search word or selection forward/backward\n\
     ^/$  First nonblank/last character of the displayed row\n\
+    f/F + char  Find right/left on the row (NORMAL)\n\
     v/V  Select characters/source lines   y  Copy selection   Esc  Leave selection\n\
     i/a  Insert before/after   I/A  Insert at source line start/end\n\
     o/O  Open source line below/above   Esc  Return to Markdown\n\
@@ -426,7 +427,7 @@ const HELP: &str = "Help (Esc to close)\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
     gg/G  Start/end   : Command   / ? Search forward/backward\n\
     n/N  Next/reverse match   :noh / :nohlsearch Hide highlights\n\
-    ff  Find files   Ctrl-o  Return from a file jump\n\
+    Ctrl-o  Return from a file jump\n\
     Backspace Edit   Enter Confirm   Esc Cancel\n\
     :w Save Markdown   :e! Reload Markdown from disk\n\
     F1 / :help Help   :q / :quit Quit   :q! Quit without saving";
