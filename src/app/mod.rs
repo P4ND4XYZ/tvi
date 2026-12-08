@@ -66,6 +66,7 @@ pub enum Motion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Move(Motion),
+    GoToSourceLine(usize),
     FindCharacter { direction: Direction, target: char },
     StartVisual,
     StartVisualLine,

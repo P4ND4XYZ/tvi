@@ -18,7 +18,8 @@ pub(super) struct Raw {
 
 impl Raw {
     pub(super) fn line_index(&self, line: usize) -> Option<usize> {
-        Some(line.min(self.starts.len().checked_sub(1)?))
+        let last = numbered_line_count(&self.starts, self.text.len()).checked_sub(1)?;
+        Some(line.min(last))
     }
 
     pub(super) fn line(&self, line: usize) -> Option<Range<usize>> {
@@ -45,6 +46,11 @@ impl Raw {
     }
 }
 
+fn numbered_line_count(starts: &[usize], source_len: usize) -> usize {
+    // A start at EOF is a display placeholder, not a numbered line.
+    starts.len() - usize::from(starts.last() == Some(&source_len))
+}
+
 fn row_at_byte(byte: usize) -> Row {
     Row {
         anchor: ViewAnchor::text(byte),
@@ -63,8 +69,7 @@ impl Layout<'static> {
         {
             layout.search_len = source.len();
         }
-        // A start at EOF is a display placeholder, not a numbered line.
-        let count = starts.len() - usize::from(starts.last() == Some(&source.len()));
+        let count = numbered_line_count(&starts, source.len());
         let gutter = count.checked_ilog10().map_or(0, |log| log as u16 + 2);
         let gutter = if gutter < width { gutter } else { 0 };
         let width = usize::from(width - gutter);
@@ -418,11 +423,75 @@ mod tests {
         assert_eq!((anchor.search_start, anchor.search_end), (start, start));
         assert!(!anchor.editable);
         assert!(layout.rows()[8].cells.is_empty());
-        assert!(layout.cursor_for_source_line(3).is_none());
         assert_eq!(layout.row_for_source_line(2), Some(9));
         assert_eq!(layout.source_line_anchor_at(4), Some(0));
         assert_eq!(layout.source_line_anchor_at(9), raw.find('Z'));
         assert_eq!(layout.row_at(ViewAnchor::text(1)), 1);
+    }
+
+    #[test]
+    fn raw_source_line_targets_clamp_to_the_start_of_the_last_real_line() {
+        for (raw, start, trailing_newline) in [
+            ("abcd\nwxyz", 5, false),
+            ("abcd\nwxyz\n", 5, true),
+            ("abcd\r\nwxyz\r\n", 6, true),
+        ] {
+            for (width, row, eof_row) in [(4, 2, 4), (40, 1, 2)] {
+                let layout = Layout::from_source(Arc::new(raw.to_owned()), width);
+                assert_eq!(layout.source_line_number(0), Some(1));
+                assert_eq!(layout.source_line_number(row), Some(2));
+                if width == 4 {
+                    assert_eq!(layout.source_line_number(row + 1), None);
+                }
+                for line in [1, 2, usize::MAX] {
+                    assert_eq!(layout.row_for_source_line(line), Some(row));
+                    let cursor = layout.cursor_for_source_line(line).unwrap();
+                    assert_eq!((cursor.row, cursor.left), (row, 0));
+                    assert_eq!(
+                        cursor.source,
+                        SourceSpan {
+                            start,
+                            end: start + 1,
+                        }
+                    );
+                }
+                assert_eq!(layout.len(), eof_row + usize::from(trailing_newline));
+                if trailing_newline {
+                    assert_eq!(layout.source_line_number(eof_row), None);
+                    assert_eq!(layout.anchor_at(eof_row), Some(ViewAnchor::text(raw.len())));
+                    assert_eq!(layout.text().lines[eof_row].to_string(), "");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_source_line_targets_can_reach_a_final_real_empty_line() {
+        for (raw, start, line) in [("\n", 0, 0), ("A\n\n", 2, 1), ("A\r\n\r\n", 3, 1)] {
+            let layout = Layout::from_source(Arc::new(raw.to_owned()), 40);
+            assert_eq!(layout.source_line_number(line), Some(line + 1));
+            assert_eq!(layout.source_line_number(line + 1), None);
+            for target in [line, line + 1, usize::MAX] {
+                assert_eq!(layout.row_for_source_line(target), Some(line));
+                let cursor = layout.cursor_for_source_line(target).unwrap();
+                assert_eq!(cursor.row, line);
+                assert_eq!(cursor.source, SourceSpan { start, end: start });
+                assert!(cursor.is_line_anchor());
+            }
+        }
+    }
+
+    #[test]
+    fn raw_empty_source_renders_a_placeholder_without_a_number_or_target() {
+        let layout = Layout::from_source(Arc::new(String::new()), 40);
+        assert_eq!(layout.len(), 1);
+        assert_eq!(layout.text().lines[0].to_string(), "");
+        assert_eq!(layout.source_line_number(0), None);
+        assert_eq!(layout.source_gutter_width(), 0);
+        for line in [0, usize::MAX] {
+            assert_eq!(layout.row_for_source_line(line), None);
+            assert!(layout.cursor_for_source_line(line).is_none());
+        }
     }
 
     #[test]

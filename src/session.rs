@@ -123,6 +123,12 @@ impl Session {
         if self.edit_files.ready() {
             return;
         }
+        if let Action::GoToSourceLine(line) = action {
+            if self.app.mode() == Mode::Normal && !self.app.help_open() {
+                self.request_source_line(line);
+            }
+            return;
+        }
         if action == Action::Submit && self.app.mode() == Mode::Command && !self.app.help_open() {
             if self.submit_command().is_some() {
                 self.app.unknown_command();
@@ -163,6 +169,17 @@ impl Session {
         if self.app.display_epoch() != epoch {
             self.clear_markdown();
             self.vcs_diff.depart(self.app.display_epoch());
+        }
+    }
+
+    fn request_source_line(&mut self, line: usize) {
+        if self
+            .app
+            .document()
+            .markdown()
+            .is_some_and(|markdown| !markdown.text().is_empty())
+        {
+            self.source_scroll = Some((self.app.document_id(), line.saturating_sub(1)));
         }
     }
 
@@ -774,15 +791,7 @@ impl Host for RefCell<Session> {
         validate_view(view)?;
         let mut session = self.borrow_mut();
         session.enforce_confirmation()?;
-        if session
-            .app
-            .document()
-            .markdown()
-            .is_some_and(|markdown| !markdown.text().is_empty())
-        {
-            let line = usize::try_from(line.max(1)).unwrap_or(usize::MAX);
-            session.source_scroll = Some((session.app.document_id(), line - 1));
-        }
+        session.request_source_line(usize::try_from(line.max(1)).unwrap_or(usize::MAX));
         Ok(())
     }
 

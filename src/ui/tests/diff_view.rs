@@ -385,7 +385,7 @@ fn input_search_yank_links_and_source_scroll_use_only_the_working_pane()
     );
 
     let split = width - ui::comparison_work_width(width);
-    demo.session.scroll_to_line(BODY_VIEW, 3)?;
+    demo.press(width, "gg3g".chars().map(Char));
     demo.paint(&mut terminal)?;
     let cursor = demo
         .session

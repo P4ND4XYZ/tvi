@@ -14,6 +14,37 @@ mod edit_files;
 mod yank;
 
 #[test]
+fn numbered_jump_centers_the_source_line_without_changing_the_search() {
+    let text: String = (1..=20).map(|i| format!("item {i}\n\n")).collect();
+    let mut h = EditorHarness::new(&text, 30, 10);
+    h.type_chars("/item 2");
+    h.press([Enter]);
+    let selected = h.session.borrow().app.search_selection();
+    assert!(selected.is_some());
+
+    assert!(!h.send(Char('2')));
+    assert!(!h.send(Char('1')));
+    h.press([Char('g')]);
+    assert_eq!(h.cursor(), Position::new(0, 4));
+    assert_eq!(h.row(4).trim_end(), "item 11");
+    let state = h.session.borrow();
+    assert_eq!(state.app.search_query(), "item 2");
+    assert_eq!(state.app.search_selection(), selected);
+}
+
+#[test]
+fn numbered_jump_uses_the_unsaved_source() {
+    let mut h = EditorHarness::new("first\nsecond", 30, 6);
+    h.toggle_view();
+    h.press([Char('O'), Char('x'), Esc]);
+    assert_eq!(h.source(), "x\nfirst\nsecond");
+    assert!(!h.send(Char('2')));
+    h.press([Char('g')]);
+    assert_eq!(h.cursor(), Position::new(2, 1));
+    assert_eq!(h.row(1).trim_end(), "2 first");
+}
+
+#[test]
 fn markdown_source_j_stops_on_a_real_empty_line() {
     let mut h = EditorHarness::new("A\n\nB", 40, 5);
     h.press([Char('j')]);

@@ -446,12 +446,15 @@ struct Fallback {
     dispatch: InputAction,
     matched: usize,
     deadline: Instant,
+    numeric_jump: bool,
 }
 
 #[derive(Default)]
 pub struct Input {
     pending: Vec<KeyEvent>,
     fallback: Option<Fallback>,
+    // A number with no remaining literal mapping needs no pending key events.
+    numeric_prefix: Option<usize>,
     mode: Option<Mode>,
 }
 
@@ -468,9 +471,37 @@ impl Input {
     }
 
     pub fn reset(&mut self) {
+        self.clear_sequence();
+        self.mode = None;
+    }
+
+    fn clear_sequence(&mut self) {
         self.pending.clear();
         self.fallback = None;
-        self.mode = None;
+        self.numeric_prefix = None;
+    }
+
+    fn match_numeric(&self, mode: KeymapMode, key: KeyEvent) -> (Option<usize>, Option<Action>) {
+        if mode != KeymapMode::Normal || key.kind != KeyEventKind::Press {
+            return (None, None);
+        }
+        let chord = Chord::from(key);
+        let line = self.numeric_prefix;
+        if !chord.unmodified() || line.is_none() && !self.pending.is_empty() {
+            return (None, None);
+        }
+        match chord.code {
+            Char(digit @ '0'..='9') => (
+                Some(
+                    line.unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(digit as usize - '0' as usize),
+                ),
+                None,
+            ),
+            Char('g') => (None, line.map(|line| Action::GoToSourceLine(line.max(1)))),
+            _ => (None, None),
+        }
     }
 
     pub fn expire(&mut self) -> Option<Dispatch> {
@@ -491,7 +522,7 @@ impl Input {
     fn dispatch_fallback(&mut self) -> Option<Dispatch> {
         let fallback = self.fallback.take()?;
         let replay = self.pending.drain(fallback.matched..).collect();
-        self.pending.clear();
+        self.clear_sequence();
         Some(Dispatch {
             action: fallback.dispatch,
             replay,
@@ -570,26 +601,30 @@ impl Input {
                 replay: Vec::new(),
             });
         };
-        let character_find = mode == KeymapMode::Normal && !comparing;
+        self.match_sequence(
+            key,
+            mode,
+            keymap,
+            mode == KeymapMode::Normal && !comparing,
+            now,
+        )
+    }
+
+    fn match_sequence(
+        &mut self,
+        key: KeyEvent,
+        mode: KeymapMode,
+        keymap: &Keymap,
+        character_find: bool,
+        now: Instant,
+    ) -> Option<Dispatch> {
         let mut first = Some(key);
         let mut queued = VecDeque::new();
         while let Some(key) = first.take().or_else(|| queued.pop_front()) {
             let repeat = key.kind == KeyEventKind::Repeat;
-            if character_find
-                && (matches!(self.pending.as_slice(), [prefix] if character_find_direction(*prefix).is_some())
-                    || matches!(
-                        self.fallback.as_ref().map(|f| f.dispatch),
-                        Some(InputAction::Builtin(Action::FindCharacter { .. }))
-                    ))
-            {
-                if repeat || matches!(key.code, KeyCode::Modifier(_)) {
-                    continue;
-                }
-                if Chord::from(key).matches_builtin(Chord::plain(Esc)) {
-                    self.pending.clear();
-                    self.fallback = None;
-                    continue;
-                }
+            let chord = Chord::from(key);
+            if self.discard_prefix_event(key, keymap, mode, character_find) {
+                continue;
             }
             if let Some(mut dispatch) = self.expire_at(now) {
                 dispatch.replay.push(key);
@@ -597,21 +632,37 @@ impl Input {
                 return Some(dispatch);
             }
             // Holding a prefix key cannot start or complete a sequence.
-            if repeat && self.pending.last().copied().map(Chord::from) == Some(Chord::from(key)) {
+            if repeat && self.pending.last().copied().map(Chord::from) == Some(chord) {
                 continue;
             }
-            self.pending.push(key);
-            let matched = if repeat && self.pending.len() > 1 {
+            let (next_line, jump) = self.match_numeric(mode, key);
+            let numeric_only = self.numeric_prefix.take().is_some() && self.pending.is_empty();
+            if !numeric_only {
+                self.pending.push(key);
+            }
+            let mut matched = if numeric_only || repeat && self.pending.len() > 1 {
                 KeyMatch::default()
             } else {
                 keymap.find(mode, &self.pending, character_find)
             };
-            if matched.prefix && !repeat {
+            if let Some(line) = next_line {
+                self.numeric_prefix = Some(line);
+                if !matched.prefix && matched.action.is_none() {
+                    // This digit went past every literal mapping. Commit to the
+                    // number and stop keeping keys for a shorter Lua fallback.
+                    self.pending.clear();
+                    self.fallback = None;
+                    continue;
+                }
+            }
+            matched.action = matched.action.or(jump.map(InputAction::Builtin));
+            if (matched.prefix || next_line.is_some()) && !repeat {
                 if let Some(dispatch) = matched.action {
                     self.fallback = Some(Fallback {
                         dispatch,
                         matched: self.pending.len(),
                         deadline: now + SEQUENCE_TIMEOUT,
+                        numeric_jump: jump.is_some(),
                     });
                 } else if let Some(fallback) = &mut self.fallback {
                     fallback.deadline = now + SEQUENCE_TIMEOUT;
@@ -619,8 +670,7 @@ impl Input {
                 continue;
             }
             if let Some(action) = matched.action {
-                self.pending.clear();
-                self.fallback = None;
+                self.clear_sequence();
                 return Some(Dispatch {
                     action,
                     replay: queued.into(),
@@ -630,6 +680,12 @@ impl Input {
                 dispatch.replay.extend(queued);
                 return Some(dispatch);
             }
+            if numeric_only {
+                // The digits were consumed into the count. Retry the mismatching
+                // key as the start of an independent mapping.
+                first = Some(key);
+                continue;
+            }
             // Discard only the first unmatched key. The suffix can contain
             // complete mappings or start a new sequence.
             for key in self.pending.drain(1..).rev() {
@@ -638,6 +694,43 @@ impl Input {
             self.pending.clear();
         }
         None
+    }
+
+    fn discard_prefix_event(
+        &mut self,
+        key: KeyEvent,
+        keymap: &Keymap,
+        mode: KeymapMode,
+        character_find: bool,
+    ) -> bool {
+        let pending_find = character_find
+            && (matches!(self.pending.as_slice(), [prefix] if character_find_direction(*prefix).is_some())
+                || matches!(
+                    self.fallback.as_ref().map(|f| f.dispatch),
+                    Some(InputAction::Builtin(Action::FindCharacter { .. }))
+                ));
+        let pending_jump =
+            self.numeric_prefix.is_some() || self.fallback.as_ref().is_some_and(|f| f.numeric_jump);
+        if !pending_find && !pending_jump {
+            return false;
+        }
+        if key.kind == KeyEventKind::Repeat || matches!(key.code, KeyCode::Modifier(_)) {
+            return true;
+        }
+        if !Chord::from(key).matches_builtin(Chord::plain(Esc)) {
+            return false;
+        }
+        // Escape cancels before timeout unless explicitly mapped after the digits.
+        if pending_jump && !self.pending.is_empty() {
+            self.pending.push(key);
+            let matched = keymap.find(mode, &self.pending, character_find);
+            self.pending.pop();
+            if matched.prefix || matched.action.is_some() {
+                return false;
+            }
+        }
+        self.clear_sequence();
+        true
     }
 }
 
@@ -1012,6 +1105,401 @@ mod tests {
                     Some(find)
                 ),
                 _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_line_jump_is_one_based_and_saturates_in_normal_even_while_comparing() {
+        let now = Instant::now();
+        let map = Keymap::default();
+        for comparing in [false, true] {
+            let mut input = Input::default();
+            let press = |input: &mut Input, ch, at| {
+                input.dispatch_body_at(
+                    KeyEvent::new(Char(ch), KeyModifiers::NONE),
+                    Mode::Normal,
+                    false,
+                    comparing,
+                    &map,
+                    at,
+                )
+            };
+            for (digits, line) in [
+                ("0".to_owned(), 1),
+                ("123".to_owned(), 123),
+                (format!("{}42", "0".repeat(1024)), 42),
+                ("9".repeat(1024), usize::MAX),
+            ] {
+                for digit in digits.chars() {
+                    assert_eq!(press(&mut input, digit, now), None);
+                }
+                let later = now + SEQUENCE_TIMEOUT * 2;
+                assert_eq!(input.expire_at(later), None);
+                assert_eq!(
+                    press(&mut input, 'g', later),
+                    Some(Dispatch {
+                        action: InputAction::Builtin(Action::GoToSourceLine(line)),
+                        replay: vec![],
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_line_jump_does_not_consume_text_outside_normal() {
+        for mode in [
+            Mode::Visual,
+            Mode::Insert,
+            Mode::Command,
+            Mode::Search(Direction::Forward),
+        ] {
+            let mut input = Input::default();
+            for ch in ['1', 'g'] {
+                assert_eq!(
+                    input.action(KeyEvent::new(Char(ch), KeyModifiers::NONE), mode, false),
+                    (mode != Mode::Visual).then_some(Action::Insert(ch)),
+                    "{mode:?}, {ch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_line_jump_requires_plain_ascii_digits_and_lowercase_g() {
+        use KeyModifiers as Mods;
+
+        for (digit, digit_mods, end, end_mods, expected) in [
+            ('１', Mods::NONE, 'g', Mods::NONE, None),
+            ('1', Mods::ALT, 'g', Mods::NONE, None),
+            ('1', Mods::NONE, 'g', Mods::CONTROL, None),
+            (
+                '1',
+                Mods::NONE,
+                'G',
+                Mods::SHIFT,
+                Some(Action::Move(Motion::End)),
+            ),
+            (
+                '1',
+                Mods::SHIFT,
+                'g',
+                Mods::NONE,
+                Some(Action::GoToSourceLine(1)),
+            ),
+        ] {
+            let mut input = Input::default();
+            let mut action =
+                |ch, mods| input.action(KeyEvent::new(Char(ch), mods), Mode::Normal, false);
+            assert_eq!(action(digit, digit_mods), None);
+            assert_eq!(action(end, end_mods), expected, "{digit}, {end}");
+        }
+    }
+
+    #[test]
+    fn numeric_line_jump_ignores_repeat_and_release_and_can_be_cleared() {
+        let mut input = Input::default();
+        let digit = KeyEvent::new(Char('2'), KeyModifiers::NONE);
+        let g = KeyEvent::new(Char('g'), KeyModifiers::NONE);
+        let action = |input: &mut Input, key| input.action(key, Mode::Normal, false);
+        let with_kind = |key: KeyEvent, kind| KeyEvent { kind, ..key };
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert_eq!(action(&mut input, with_kind(digit, kind)), None);
+        }
+        assert_eq!(action(&mut input, g), None);
+        assert_eq!(action(&mut input, g), Some(Action::Move(Motion::Start)));
+
+        assert_eq!(action(&mut input, digit), None);
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert_eq!(action(&mut input, with_kind(digit, kind)), None);
+            assert_eq!(action(&mut input, with_kind(g, kind)), None);
+        }
+        assert_eq!(action(&mut input, g), Some(Action::GoToSourceLine(2)));
+
+        assert_eq!(action(&mut input, digit), None);
+        input.reset();
+        assert_eq!(action(&mut input, g), None);
+        assert_eq!(action(&mut input, digit), None);
+        assert_eq!(input.action(g, Mode::Visual, false), None);
+        assert_eq!(action(&mut input, g), None);
+    }
+
+    #[test]
+    fn numeric_line_jump_retries_mismatching_keys_as_independent_mappings() -> Result<(), String> {
+        let mut map = Keymap::default();
+        map.register(KeymapMode::Normal, "<F2>x", 1, None)?;
+        let now = Instant::now();
+        let mut input = Input::default();
+        let mut press = |code| {
+            input
+                .dispatch_at(
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    Mode::Normal,
+                    false,
+                    &map,
+                    now,
+                )
+                .map(|dispatch| dispatch.action)
+        };
+        assert_eq!(press(Char('2')), None);
+        assert_eq!(
+            press(Char('j')),
+            Some(InputAction::Builtin(Action::Move(Motion::LineDown)))
+        );
+        assert_eq!(press(Char('1')), None);
+        assert_eq!(press(Char('2')), None);
+        assert_eq!(
+            press(Char('/')),
+            Some(InputAction::Builtin(Action::StartSearch(
+                Direction::Forward
+            )))
+        );
+        assert_eq!(press(Char('f')), None);
+        assert_eq!(
+            press(Char('2')),
+            Some(InputAction::Builtin(Action::FindCharacter {
+                direction: Direction::Forward,
+                target: '2',
+            }))
+        );
+        assert_eq!(press(Char('2')), None);
+        assert_eq!(press(F(2)), None);
+        assert_eq!(press(Char('x')), Some(InputAction::Lua(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_leader_and_exact_lua_mappings_share_the_jump_prefix() -> Result<(), String> {
+        let mut map = Keymap::default();
+        map.set_leader("1")?;
+        map.register(KeymapMode::Normal, "<Leader>q", 1, None)?;
+        map.register(KeymapMode::Normal, "1", 2, None)?;
+        map.register(KeymapMode::Normal, "1g", 3, None)?;
+        let now = Instant::now();
+        let press = |input: &mut Input, ch| {
+            input
+                .dispatch_at(
+                    KeyEvent::new(Char(ch), KeyModifiers::NONE),
+                    Mode::Normal,
+                    false,
+                    &map,
+                    now,
+                )
+                .map(|dispatch| dispatch.action)
+        };
+        let mut input = Input::default();
+        for (prefix, end, expected) in [
+            ("1", 'q', InputAction::Lua(1)),
+            ("1", 'g', InputAction::Lua(3)),
+            ("12", 'g', InputAction::Builtin(Action::GoToSourceLine(12))),
+        ] {
+            for ch in prefix.chars() {
+                assert_eq!(press(&mut input, ch), None);
+            }
+            assert_eq!(press(&mut input, end), Some(expected));
+        }
+        assert_eq!(press(&mut input, '1'), None);
+        assert_eq!(
+            input.expire_at(now + SEQUENCE_TIMEOUT),
+            Some(Dispatch {
+                action: InputAction::Lua(2),
+                replay: vec![],
+            })
+        );
+        assert_eq!(press(&mut input, '1'), None);
+        assert_eq!(
+            input.dispatch_at(
+                KeyEvent::new(Esc, KeyModifiers::NONE),
+                Mode::Normal,
+                false,
+                &map,
+                now,
+            ),
+            None
+        );
+        assert_eq!(input.expire_at(now + SEQUENCE_TIMEOUT), None);
+        Ok(())
+    }
+
+    #[test]
+    fn digits_beyond_literal_mappings_commit_to_a_jump_without_a_deadline() -> Result<(), String> {
+        let now = Instant::now();
+        let later = now + SEQUENCE_TIMEOUT * 2;
+        for (longer, digits, line) in [
+            (None, "12".to_owned(), 12),
+            (Some("12x"), format!("12{}", "9".repeat(4096)), usize::MAX),
+        ] {
+            let mut map = Keymap::default();
+            map.register(KeymapMode::Normal, "1", 1, None)?;
+            if let Some(longer) = longer {
+                map.register(KeymapMode::Normal, longer, 2, None)?;
+            }
+            let press = |input: &mut Input, ch, at| {
+                input.dispatch_at(
+                    KeyEvent::new(Char(ch), KeyModifiers::NONE),
+                    Mode::Normal,
+                    false,
+                    &map,
+                    at,
+                )
+            };
+            let mut input = Input::default();
+            for digit in digits.chars() {
+                assert_eq!(press(&mut input, digit, now), None);
+            }
+            assert!(
+                input.pending.is_empty(),
+                "raw digit keys are no longer needed"
+            );
+            assert_eq!(input.expire_at(later), None);
+            assert_eq!(
+                press(&mut input, 'g', later),
+                Some(Dispatch {
+                    action: InputAction::Builtin(Action::GoToSourceLine(line)),
+                    replay: vec![],
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_viable_literal_prefix_preserves_the_shorter_digit_fallback() -> Result<(), String> {
+        let mut map = Keymap::default();
+        map.register(KeymapMode::Normal, "1", 1, None)?;
+        map.register(KeymapMode::Normal, "12x", 2, None)?;
+        let now = Instant::now();
+        let key = |ch| KeyEvent::new(Char(ch), KeyModifiers::NONE);
+        let press =
+            |input: &mut Input, ch| input.dispatch_at(key(ch), Mode::Normal, false, &map, now);
+        for end in [Some('j'), None] {
+            let mut input = Input::default();
+            assert_eq!(press(&mut input, '1'), None);
+            assert_eq!(press(&mut input, '2'), None);
+            let (dispatch, replay) = match end {
+                Some(ch) => (press(&mut input, ch), vec![key('2'), key(ch)]),
+                None => (input.expire_at(now + SEQUENCE_TIMEOUT), vec![key('2')]),
+            };
+            assert_eq!(
+                dispatch,
+                Some(Dispatch {
+                    action: InputAction::Lua(1),
+                    replay,
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_jump_allows_explicit_escape_mappings_and_prefixes() -> Result<(), String> {
+        let now = Instant::now();
+        for prefix in ["1", "12g"] {
+            for tail in ["", "x"] {
+                let mut map = Keymap::default();
+                map.register(KeymapMode::Normal, "1", 1, None)?;
+                map.register(KeymapMode::Normal, &format!("{prefix}<Esc>{tail}"), 2, None)?;
+                let press = |input: &mut Input, code| {
+                    input.dispatch_at(
+                        KeyEvent::new(code, KeyModifiers::NONE),
+                        Mode::Normal,
+                        false,
+                        &map,
+                        now,
+                    )
+                };
+                let mut input = Input::default();
+                for ch in prefix.chars() {
+                    assert_eq!(press(&mut input, Char(ch)), None);
+                }
+                let dispatch = press(&mut input, Esc);
+                let dispatch = if tail.is_empty() {
+                    dispatch
+                } else {
+                    assert_eq!(dispatch, None);
+                    press(&mut input, Char('x'))
+                };
+                assert_eq!(
+                    dispatch,
+                    Some(Dispatch {
+                        action: InputAction::Lua(2),
+                        replay: vec![],
+                    }),
+                    "{prefix}<Esc>{tail}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn character_find_escape_still_cancels_before_an_explicit_lua_mapping() -> Result<(), String> {
+        let mut map = Keymap::default();
+        map.register(KeymapMode::Normal, "f<Esc>", 1, None)?;
+        let mut input = Input::default();
+        let now = Instant::now();
+        for code in [Char('f'), Esc] {
+            assert_eq!(
+                input.dispatch_at(
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    Mode::Normal,
+                    false,
+                    &map,
+                    now,
+                ),
+                None
+            );
+        }
+        assert_eq!(input.expire_at(now + SEQUENCE_TIMEOUT), None);
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_jump_fallback_replays_suffix_and_escape_cancels() -> Result<(), String> {
+        let mut map = Keymap::default();
+        map.register(KeymapMode::Normal, "12gxy", 1, None)?;
+        let now = Instant::now();
+        let key = |ch| KeyEvent::new(Char(ch), KeyModifiers::NONE);
+        let press =
+            |input: &mut Input, key, at| input.dispatch_at(key, Mode::Normal, false, &map, at);
+        let jump = InputAction::Builtin(Action::GoToSourceLine(12));
+        for end in [
+            Some(key('y')),
+            Some(key('j')),
+            Some(KeyEvent::new(Esc, KeyModifiers::NONE)),
+            None,
+        ] {
+            let mut input = Input::default();
+            for ch in "12gx".chars() {
+                assert_eq!(press(&mut input, key(ch), now), None);
+            }
+            assert_eq!(input.expire_at(now + SEQUENCE_TIMEOUT / 2), None);
+            let later = now + SEQUENCE_TIMEOUT;
+            match end {
+                Some(end) if end.code == Char('y') => assert_eq!(
+                    press(&mut input, end, now).map(|dispatch| dispatch.action),
+                    Some(InputAction::Lua(1))
+                ),
+                Some(end) if end.code == Esc => {
+                    assert_eq!(press(&mut input, end, later), None);
+                    assert_eq!(input.expire_at(later), None);
+                }
+                Some(end) => assert_eq!(
+                    press(&mut input, end, now),
+                    Some(Dispatch {
+                        action: jump,
+                        replay: vec![key('x'), end],
+                    })
+                ),
+                None => assert_eq!(
+                    input.expire_at(later),
+                    Some(Dispatch {
+                        action: jump,
+                        replay: vec![key('x')],
+                    })
+                ),
             }
         }
         Ok(())

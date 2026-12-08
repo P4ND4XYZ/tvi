@@ -457,7 +457,8 @@ const HELP: &str = "Help (Esc to close)\n\
     dd  Delete source line   D  Delete to source line end\n\
     yy  Yank source line   p  Put from the unnamed register\n\
     Ctrl-d/u  Half page   Ctrl-f/b Page   PgDn/PgUp Page\n\
-    gg/G  Start/end   : Command   / ? Search forward/backward\n\
+    gg/G  Start/end   120g  Go to source line 120 (NORMAL)\n\
+    : Command   / ? Search forward/backward\n\
     n/N  Next/reverse match   :noh / :nohlsearch Hide highlights\n\
     Ctrl-o  Return from a file jump\n\
     Backspace Edit   Enter Confirm   Esc Cancel\n\
