@@ -137,7 +137,7 @@ impl App {
                 if !boundary(md.text(), span.start) || !boundary(md.text(), span.end) {
                     return None;
                 }
-                if kind == InsertKind::After {
+                if kind == InsertKind::After && !cell.is_line_anchor() {
                     // An entity can occupy one rendered cell but several source
                     // graphemes. Append after the last source grapheme it owns.
                     md.text()[span.start..span.end]

@@ -229,10 +229,15 @@ impl EditBuffer {
     pub(crate) fn delete_line(&mut self, target: Range<usize>, kind: LineDelete) -> bool {
         let text = self.shared_text();
         let at = target.start;
-        if target.is_empty() || !text.is_char_boundary(at) || !text.is_char_boundary(target.end) {
+        if at > target.end || !text.is_char_boundary(at) || !text.is_char_boundary(target.end) {
             return false;
         }
         let line = Line::at(text, at);
+        if target.is_empty()
+            && !(kind == LineDelete::Whole && at == line.start && at == line.end && at < line.next)
+        {
+            return false;
+        }
         let (at, range) = match kind {
             LineDelete::Whole => {
                 // Like a VISUAL line deletion, the line itself is still a
@@ -635,6 +640,38 @@ mod tests {
                 assert!(!edit.undo());
             }
         }
+    }
+
+    #[test]
+    fn whole_line_delete_accepts_a_zero_length_target_only_on_real_empty_lines() {
+        for ending in ["\n", "\r\n"] {
+            let source = format!("あ{ending}{ending}B{ending}");
+            let at = "あ".len() + ending.len();
+            let mut edit = buffer(&source);
+            for invalid in [
+                0,
+                1,
+                "あ".len(),
+                at + ending.len(),
+                source.len(),
+                source.len() + 1,
+            ] {
+                assert!(!edit.delete_line(invalid..invalid, LineDelete::Whole));
+            }
+            if ending == "\r\n" {
+                assert!(!edit.delete_line(at + 1..at + 1, LineDelete::Whole));
+            }
+            assert!(!edit.delete_line(at + 1..at, LineDelete::Whole));
+            assert!(!edit.delete_line(at..at, LineDelete::ToEnd));
+            assert_state(&edit, &source, 0);
+            assert!(!edit.undo());
+            assert!(edit.delete_line(at..at, LineDelete::Whole));
+            assert_state(&edit, &format!("あ{ending}B{ending}"), at);
+            assert!(edit.undo());
+            assert_state(&edit, &source, at);
+            assert!(!edit.undo());
+        }
+        assert!(!buffer("").delete_line(0..0, LineDelete::Whole));
     }
 
     #[test]

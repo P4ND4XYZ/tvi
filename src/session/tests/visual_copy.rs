@@ -78,6 +78,38 @@ fn visual_y_copies_to_clipboard_only_after_success() -> Result<(), Box<dyn Error
 }
 
 #[test]
+fn source_linewise_y_copies_only_the_empty_lines_original_newline() {
+    use crate::app::Motion;
+
+    for newline in ["\n", "\r\n"] {
+        let source = format!("A{newline}{newline}B");
+        let doc = document_from_markdown(Path::new("copy.md"), source);
+        let mut session = Session::new(doc);
+        let clipboard = Rc::new(RefCell::new(Clipboard::default()));
+        session.clipboard = Box::new(clipboard.clone());
+        session.toggle_markdown_view().unwrap();
+        let layout = session.markdown_layout(None, 40, ImageMode::Text).unwrap();
+        session.app.reflow(&layout, 3);
+        for action in [
+            Action::Move(Motion::LineDown),
+            Action::StartVisualLine,
+            Action::CopyVisual,
+        ] {
+            session.apply(action, &layout, layout.body_search_text());
+        }
+        assert_eq!(clipboard.borrow().writes.len(), 1);
+        assert_eq!(clipboard.borrow().writes[0].as_bytes(), newline.as_bytes());
+        assert_eq!(session.app.mode(), Mode::Normal);
+        assert!(session.app.visual_source().is_none());
+        let start = 1 + newline.len();
+        assert_eq!(
+            session.app.cursor_source(),
+            Some(SourceSpan { start, end: start })
+        );
+    }
+}
+
+#[test]
 fn selecting_from_a_header_cell_to_the_last_row_copies_the_whole_table() {
     use crate::app::Motion;
 

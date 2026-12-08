@@ -5,10 +5,25 @@ use crossterm::event::KeyCode::{
 use ratatui::{
     Terminal,
     backend::{Backend, TestBackend},
+    style::Modifier,
 };
 
 #[path = "edit_files.rs"]
 mod edit_files;
+
+#[test]
+fn markdown_source_j_stops_on_a_real_empty_line() {
+    let mut h = EditorHarness::new("A\n\nB", 40, 5);
+    h.press([Char('j')]);
+    assert_eq!(
+        h.session.borrow().app.cursor_source(),
+        Some(SourceSpan { start: 3, end: 4 })
+    );
+    h.press([Char('k')]);
+    h.toggle_view();
+    h.press([Char('j')]);
+    assert_eq!(h.cursor(), Position::new(0, 1));
+}
 
 struct EditorHarness {
     session: Rc<RefCell<Session>>,
@@ -468,6 +483,163 @@ fn normal_line_deletes_use_original_lines_and_undo_in_both_views() {
             assert_eq!(h.session.borrow().app.cursor_source(), before);
             assert!(!h.session.borrow().app.markdown_dirty());
             assert_eq!(h.session.borrow().app.showing_markdown_source(), raw);
+        }
+    }
+}
+
+#[test]
+fn source_vertical_moves_preserve_the_column_across_wraps_and_empty_lines() {
+    let mut h = EditorHarness::new("ABCDEFG\n\n\nWXYZ", 4, 7);
+    h.toggle_view();
+    h.press([Right, Right]);
+    for (key, x, y) in [
+        (Char('j'), 2, 1),
+        (Down, 0, 2),
+        (Char('j'), 0, 3),
+        (Down, 2, 4),
+        (Up, 0, 3),
+        (Char('k'), 0, 2),
+        (Up, 2, 1),
+    ] {
+        h.press([key]);
+        assert_eq!(h.cursor(), Position::new(x, y), "{key:?}");
+    }
+}
+
+#[test]
+fn source_character_and_word_motions_do_not_target_empty_line_anchors() {
+    let mut h = EditorHarness::new("A\n\n\nB", 40, 6);
+    h.toggle_view();
+    for (keys, y) in [
+        (&[Char('l')][..], 3),
+        (&[Char('h')][..], 0),
+        (&[Right][..], 3),
+        (&[Left][..], 0),
+        (&[Char('w')][..], 3),
+        (&[Char('b')][..], 0),
+        (&[Char('W')][..], 3),
+        (&[Char('B')][..], 0),
+        (&[Char('h')][..], 0),
+        (&[Down, Char('l')][..], 3),
+    ] {
+        h.press(keys.iter().copied());
+        assert_eq!(h.cursor(), Position::new(0, y), "{keys:?}");
+    }
+    h.press([Up]);
+    for find in ['f', 'F'] {
+        h.send(Char(find));
+        h.press([Char(' ')]);
+        assert_eq!(h.cursor(), Position::new(0, 2));
+    }
+    h.press([Char('h'), Down]);
+    assert_eq!(h.cursor(), Position::new(0, 1));
+    h.press([Char('*')]);
+    assert_eq!(h.cursor(), Position::new(0, 1));
+    assert!(h.session.borrow().app.search_query().is_empty());
+}
+
+#[test]
+fn source_line_selection_highlights_and_deletes_real_empty_lines() {
+    for newline in ["\n", "\r\n"] {
+        let source = format!("A{newline}{newline}{newline}B");
+        let mut h = EditorHarness::new(&source, 40, 6);
+        h.toggle_view();
+        h.press([Down, Char('v')]);
+        assert_eq!(h.mode(), Mode::Normal);
+        h.press([Char('V')]);
+        assert_eq!(h.mode(), Mode::Visual);
+        let end_of_a = 1 + newline.len();
+        let end_of_first_blank = end_of_a + newline.len();
+        assert_eq!(
+            h.session.borrow().app.visual_source(),
+            Some(SourceSpan {
+                start: end_of_a,
+                end: end_of_first_blank,
+            })
+        );
+        let assert_reversed = |h: &EditorHarness, row, selected| {
+            let buffer = h.terminal.backend().buffer();
+            for x in 0..buffer.area.width {
+                assert_eq!(
+                    buffer[(x, row)].modifier.contains(Modifier::REVERSED),
+                    selected && x == 0,
+                    "column {x}, row {row}"
+                );
+            }
+        };
+        assert_reversed(&h, 1, true);
+        assert_reversed(&h, 2, false);
+        h.press([Char('j')]);
+        assert_eq!(h.cursor(), Position::new(0, 2));
+        assert_reversed(&h, 1, true);
+        assert_reversed(&h, 2, true);
+        h.press([Up, Char('x')]);
+        assert_eq!(h.mode(), Mode::Normal);
+        assert_eq!(h.source(), format!("A{newline}{newline}B"));
+        h.press([Char('u')]);
+        assert_eq!(h.source(), source);
+    }
+}
+
+#[test]
+fn source_character_selection_across_an_empty_line_deletes_only_characters() {
+    for newline in ["\n", "\r\n"] {
+        let mut h = EditorHarness::new(&format!("A{newline}{newline}B"), 40, 6);
+        h.toggle_view();
+        h.press([Char('v'), Down, Down]);
+        let buffer = h.terminal.backend().buffer();
+        for x in 0..buffer.area.width {
+            assert!(!buffer[(x, 1)].modifier.contains(Modifier::REVERSED));
+        }
+        h.press([Char('x')]);
+        assert_eq!(h.mode(), Mode::Normal);
+        assert_eq!(h.source(), newline.repeat(2));
+    }
+}
+
+#[test]
+fn source_empty_line_allows_dd_and_restores_its_cursor_on_undo_but_ignores_x_and_d() {
+    for newline in ["\n", "\r\n"] {
+        let source = format!("A{newline}{newline}{newline}B");
+        let mut h = EditorHarness::new(&source, 40, 6);
+        h.toggle_view();
+        h.press([Down, Down, Char('x'), Char('D')]);
+        assert_eq!(h.source(), source);
+        assert!(!h.session.borrow().app.markdown_dirty());
+        h.press([Char('u')]);
+        assert_eq!(
+            h.session.borrow().app.notice(),
+            Some("元に戻せる編集がありません")
+        );
+        assert_eq!(h.cursor(), Position::new(0, 2));
+        h.send(Char('d'));
+        h.press([Char('d')]);
+        assert_eq!(h.source(), format!("A{newline}{newline}B"));
+        h.press([Char('u')]);
+        assert_eq!(h.source(), source);
+        assert_eq!(h.cursor(), Position::new(0, 2));
+        assert!(!h.session.borrow().app.markdown_dirty());
+    }
+}
+
+#[test]
+fn source_empty_line_insert_keys_use_its_original_line() {
+    for newline in ["\n", "\r\n"] {
+        let source = format!("A{newline}{newline}B");
+        for (key, expected) in [
+            ('i', format!("A{newline}!{newline}B")),
+            ('a', format!("A{newline}!{newline}B")),
+            ('I', format!("A{newline}!{newline}B")),
+            ('A', format!("A{newline}!{newline}B")),
+            ('o', format!("A{newline}{newline}!{newline}B")),
+            ('O', format!("A{newline}!{newline}{newline}B")),
+        ] {
+            let mut h = EditorHarness::new(&source, 40, 6);
+            h.toggle_view();
+            h.press([Down, Char(key)]);
+            assert_eq!(h.mode(), Mode::Insert, "{key}");
+            h.press([Char('!'), Esc]);
+            assert_eq!(h.source(), expected, "{key}");
         }
     }
 }

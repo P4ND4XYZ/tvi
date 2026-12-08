@@ -269,7 +269,12 @@ fn highlight_visual(frame: &mut Frame<'_>, app: &App, body: Rect, layout: &Layou
     let top = app.top_row();
     let style = Style::new().add_modifier(Modifier::REVERSED);
     for cell in grid.in_rows(top, top + usize::from(body.height)) {
-        if !selection.intersects(cell.source) {
+        let selected = if cell.is_line_anchor() {
+            app.visual_line() && (selection.start..selection.end).contains(&cell.source.start)
+        } else {
+            selection.intersects(cell.source)
+        };
+        if !selected {
             continue;
         }
         if let (Ok(row), Ok(left), Ok(right)) = (

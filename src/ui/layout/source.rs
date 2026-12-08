@@ -74,6 +74,20 @@ impl Layout<'static> {
                 .strip_suffix("\r\n")
                 .or_else(|| original.strip_suffix('\n'))
                 .unwrap_or(original);
+            if content.is_empty() && start < end {
+                cursor.push(CursorCell {
+                    row: layout.rows.len(),
+                    left: 0,
+                    right: 1,
+                    source: SourceSpan { start, end: start },
+                    search_start: start,
+                    search_end: start,
+                    whitespace: true,
+                    contiguous: true,
+                    editable: false,
+                    table_cell: None,
+                });
+            }
             let mut row = row_at_byte(start);
             let mut line = String::new();
             let mut column = 0;
@@ -373,6 +387,7 @@ mod tests {
                 (5, "界"),
                 (6, "e\u{301}"),
                 (7, "\x1b"),
+                (8, ""),
                 (9, "Z")
             ]
         );
@@ -380,11 +395,42 @@ mod tests {
             assert_eq!(layout.row_at(layout.anchor_at(row).unwrap()), row);
         }
         assert_eq!(layout.row_for_source_line(1), Some(8));
-        assert!(layout.cursor_for_source_line(1).is_none());
+        let anchor = layout.cursor_for_source_line(1).unwrap();
+        let start = raw.find("\r\n\r\n").unwrap() + 2;
+        assert_eq!((anchor.row, anchor.left, anchor.right), (8, 0, 1));
+        assert_eq!(anchor.source, SourceSpan { start, end: start });
+        assert_eq!((anchor.search_start, anchor.search_end), (start, start));
+        assert!(!anchor.editable);
+        assert!(layout.rows()[8].cells.is_empty());
+        assert!(layout.cursor_for_source_line(3).is_none());
         assert_eq!(layout.row_for_source_line(2), Some(9));
         assert_eq!(layout.source_line_anchor_at(4), Some(0));
         assert_eq!(layout.source_line_anchor_at(9), raw.find('Z'));
         assert_eq!(layout.row_at(ViewAnchor::text(1)), 1);
+    }
+
+    #[test]
+    fn raw_anchors_require_a_real_empty_line_and_nonzero_width() {
+        for (raw, expected_rows) in [
+            ("", &[][..]),
+            ("A\n", &[][..]),
+            ("A\n\n", &[1][..]),
+            ("\n\r\n\t\n  \n", &[0, 1][..]),
+        ] {
+            for width in [0, 40] {
+                let layout = Layout::from_source(Arc::new(raw.to_owned()), width);
+                let rows = layout
+                    .cursor_grid()
+                    .unwrap()
+                    .in_rows(0, layout.len())
+                    .iter()
+                    .filter(|cell| cell.is_line_anchor())
+                    .map(|cell| cell.row)
+                    .collect::<Vec<_>>();
+                assert_eq!(rows, if width == 0 { &[] } else { expected_rows });
+                assert_eq!(layout.body_search_text(), raw);
+            }
+        }
     }
 
     #[test]

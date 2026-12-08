@@ -27,6 +27,10 @@ struct CursorPoint {
 }
 
 impl CursorCell {
+    pub(crate) fn is_line_anchor(&self) -> bool {
+        self.source.start == self.source.end
+    }
+
     fn point(&self) -> CursorPoint {
         CursorPoint {
             source: self.source,
@@ -35,8 +39,8 @@ impl CursorCell {
     }
 }
 
-/// Selectable graphemes in visual order, with a separate source-order index
-/// because column continuations in wrapped tables can interleave.
+/// Selectable graphemes and empty-line anchors in visual order, with a separate
+/// source-order index because wrapped table columns can interleave.
 #[derive(Default)]
 pub struct CursorGrid {
     cells: Vec<CursorCell>,
@@ -122,7 +126,7 @@ impl CursorGrid {
         for cell in self
             .cells
             .iter()
-            .filter(|cell| cell.source.intersects(selection))
+            .filter(|cell| !cell.is_line_anchor() && cell.source.intersects(selection))
         {
             if !cell.editable
                 || cell.source.start < selection.start
@@ -195,12 +199,12 @@ impl CursorGrid {
                     self.cells[..index]
                         .iter()
                         .rev()
-                        .find(|cell| cell.source != point.source)
+                        .find(|cell| !cell.is_line_anchor() && cell.source != point.source)
                         .copied()
                 } else {
                     self.cells[index + 1..]
                         .iter()
-                        .find(|cell| cell.source != point.source)
+                        .find(|cell| !cell.is_line_anchor() && cell.source != point.source)
                         .copied()
                 }
             }
@@ -209,7 +213,7 @@ impl CursorGrid {
                 let target = if motion == Motion::RowStart {
                     cells.iter().find(|cell| !cell.whitespace)
                 } else {
-                    cells.last()
+                    cells.last().filter(|cell| !cell.is_line_anchor())
                 };
                 if target.is_some() {
                     *column = None;
@@ -292,6 +296,7 @@ impl App {
         self.sync_cursor(rows);
         if let Some(cell) = rows.cursor_grid().and_then(|grid| self.cursor_cell(grid))
             && let Some(markdown) = self.document.markdown()
+            && (line || !cell.is_line_anchor())
             && (self.viewport.top..self.viewport.top + self.viewport.height).contains(&cell.row)
         {
             self.cursor.selection = Some(if line {
@@ -371,7 +376,20 @@ impl App {
             None
         } else {
             let row = self.viewport.top;
-            if motion == Motion::LineUp || motion == Motion::CharacterLeft {
+            if motion == Motion::CharacterLeft {
+                let end = grid.row_start(row + 1).max(1);
+                grid.cells[..end]
+                    .iter()
+                    .rfind(|cell| !cell.is_line_anchor())
+                    .copied()
+            } else if motion == Motion::CharacterRight {
+                let (before, after) = grid.cells.split_at(grid.row_start(row));
+                after
+                    .iter()
+                    .find(|cell| !cell.is_line_anchor())
+                    .or_else(|| before.iter().rfind(|cell| !cell.is_line_anchor()))
+                    .copied()
+            } else if motion == Motion::LineUp {
                 grid.cells
                     .get(grid.row_start(row + 1).saturating_sub(1))
                     .copied()
