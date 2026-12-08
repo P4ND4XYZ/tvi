@@ -155,6 +155,14 @@ pub fn body_area(area: Rect, mode: Mode) -> Rect {
     }
 }
 
+fn work_area(body: Rect, layout: &Layout<'_>) -> Rect {
+    if layout.comparison.is_some() {
+        return diff::work_area(body);
+    }
+    let gutter = layout.source_gutter_width().min(body.width);
+    Rect::new(body.x + gutter, body.y, body.width - gutter, body.height)
+}
+
 #[cfg(test)]
 pub fn draw(
     frame: &mut Frame<'_>,
@@ -189,6 +197,7 @@ pub(crate) fn draw_with_images(
             body,
         );
     } else if !body.is_empty() {
+        let work = work_area(body, layout);
         if let Some(comparison) = &layout.comparison {
             diff::draw(
                 frame,
@@ -200,6 +209,24 @@ pub(crate) fn draw_with_images(
                 scheme,
             );
         } else {
+            if work.x > body.x {
+                let gutter = Rect {
+                    width: work.x - body.x,
+                    ..body
+                };
+                let numbers = (app.top_row()..layout.rows().len())
+                    .take(usize::from(body.height))
+                    .map(|row| match layout.source_line_number(row) {
+                        Some(number) => Line::raw(format!("{number} ")),
+                        None => Line::default(),
+                    });
+                frame.render_widget(
+                    Paragraph::new(numbers.collect::<Text<'_>>())
+                        .right_aligned()
+                        .style(normal.add_modifier(Modifier::DIM)),
+                    gutter,
+                );
+            }
             let lines = text
                 .lines
                 .iter()
@@ -212,10 +239,9 @@ pub(crate) fn draw_with_images(
                 });
             frame.render_widget(
                 Paragraph::new(lines.collect::<Text<'_>>()).style(normal.patch(text.style)),
-                body,
+                work,
             );
         }
-        let work = diff::work_area(body, layout);
         highlight(frame, app, work, layout, scheme);
         highlight_visual(frame, app, work, layout);
         if images_match && !float_active {
@@ -247,7 +273,7 @@ pub(crate) fn body_cursor(
     layout: &Layout<'_>,
     float_active: bool,
 ) -> Option<Position> {
-    let body = diff::work_area(body, layout);
+    let body = work_area(body, layout);
     if body.is_empty()
         || app.document().markdown().is_none()
         || float_active
@@ -450,6 +476,7 @@ mod tests {
     use input::Input;
 
     mod body_search;
+    mod source_numbers;
 
     fn paint(
         terminal: &mut Terminal<TestBackend>,

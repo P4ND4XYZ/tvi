@@ -38,12 +38,8 @@ fn panes(body: Rect) -> (Rect, Rect, Rect) {
     )
 }
 
-pub(super) fn work_area(body: Rect, layout: &Layout<'_>) -> Rect {
-    if layout.comparison.is_some() {
-        panes(body).2
-    } else {
-        body
-    }
+pub(super) fn work_area(body: Rect) -> Rect {
+    panes(body).2
 }
 
 fn styled<'a>(mut line: Line<'a>, scheme: &Colorscheme) -> Line<'a> {

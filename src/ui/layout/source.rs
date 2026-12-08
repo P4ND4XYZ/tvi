@@ -13,6 +13,7 @@ use super::{Cell, Layout, Row};
 pub(super) struct Raw {
     pub(super) text: Arc<String>,
     pub(super) starts: Vec<usize>,
+    gutter: u16,
 }
 
 impl Raw {
@@ -62,7 +63,11 @@ impl Layout<'static> {
         {
             layout.search_len = source.len();
         }
-        let width = usize::from(width);
+        // A start at EOF is a display placeholder, not a numbered line.
+        let count = starts.len() - usize::from(starts.last() == Some(&source.len()));
+        let gutter = count.checked_ilog10().map_or(0, |log| log as u16 + 2);
+        let gutter = if gutter < width { gutter } else { 0 };
+        let width = usize::from(width - gutter);
         for (i, &start) in starts.iter().enumerate() {
             layout.logical_rows.push(layout.rows.len());
             if width == 0 {
@@ -163,12 +168,23 @@ impl Layout<'static> {
         layout.raw = Some(Raw {
             text: source,
             starts,
+            gutter,
         });
         layout
     }
 }
 
 impl Layout<'_> {
+    pub(in crate::ui) fn source_gutter_width(&self) -> u16 {
+        self.raw.as_ref().map_or(0, |raw| raw.gutter)
+    }
+
+    pub(in crate::ui) fn source_line_number(&self, row: usize) -> Option<usize> {
+        let raw = self.raw.as_ref()?;
+        let line = self.logical_rows.binary_search(&row).ok()?;
+        (*raw.starts.get(line)? < raw.text.len()).then_some(line + 1)
+    }
+
     pub(super) fn raw_row_at(&self, anchor: ViewAnchor) -> usize {
         let first = self
             .rows

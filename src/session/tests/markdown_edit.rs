@@ -24,7 +24,7 @@ fn markdown_source_j_stops_on_a_real_empty_line() {
     h.press([Char('k')]);
     h.toggle_view();
     h.press([Char('j')]);
-    assert_eq!(h.cursor(), Position::new(0, 1));
+    assert_eq!(h.cursor(), Position::new(2, 1));
 }
 
 struct EditorHarness {
@@ -214,8 +214,8 @@ fn toggle_uses_the_current_source_without_changing_edit_or_document_generations(
     assert_eq!(h.session.borrow().app.cursor_source(), original_cursor);
     let revision = h.session.borrow().app.edit_revision();
     h.toggle_view();
-    assert_eq!(h.row(0).trim_end(), "**!alpha**");
-    assert_eq!(h.cursor().x, 3);
+    assert_eq!(h.row(0).trim_end(), "1 **!alpha**");
+    assert_eq!(h.cursor().x, 5);
     {
         let state = h.session.borrow();
         assert_eq!(state.app.cursor_source(), original_cursor);
@@ -229,9 +229,9 @@ fn toggle_uses_the_current_source_without_changing_edit_or_document_generations(
     assert_eq!(h.mode(), Mode::Insert);
     assert_eq!(h.row(0).trim_end(), "?**alpha**");
     h.press([Esc]);
-    assert_eq!(h.row(0).trim_end(), "?**alpha**");
+    assert_eq!(h.row(0).trim_end(), "1 ?**alpha**");
     h.press([Char('u')]);
-    assert_eq!(h.row(0).trim_end(), "**alpha**");
+    assert_eq!(h.row(0).trim_end(), "1 **alpha**");
     h.press([Char('^')]);
     h.toggle_view();
     assert_eq!(h.row(0).trim_end(), "alpha");
@@ -265,7 +265,7 @@ fn toggle_reconciles_search_and_rejects_non_normal_modes_without_side_effects() 
         assert_eq!(state.markdown_view_revision, revision);
         drop(state);
         h.press([Esc]);
-        assert!(h.row(0).starts_with("**alpha**"));
+        assert!(h.row(0).starts_with("1 **alpha**"));
     }
 
     let mut state = h.session.borrow_mut();
@@ -295,15 +295,15 @@ fn history_and_reload_follow_the_current_markdown_view() {
     }
     h.draw();
     h.toggle_view();
-    assert_eq!(h.row(0).trim_end(), "**next**");
+    assert_eq!(h.row(0).trim_end(), "1 **next**");
     h.with_layout(|layout| h.session.borrow_mut().apply(Action::JumpBack, layout, ""));
     h.draw();
-    assert!(h.row(0).starts_with("**fourth**"));
+    assert!(h.row(0).starts_with("7 **fourth**"));
     h.session
         .borrow_mut()
         .install_reloaded_markdown(format!("{text}!"));
     h.draw();
-    assert!(h.row(0).starts_with("**fourth**!"));
+    assert!(h.row(0).starts_with("7 **fourth**!"));
 }
 
 #[test]
@@ -319,10 +319,14 @@ fn comparison_temporarily_uses_formatted_view_and_closes_to_latest_source() {
             .is_empty()
     );
     h.draw();
-    assert_eq!(h.row(0).trim_end(), "**alpha**");
+    assert_eq!(h.row(0).trim_end(), "1 **alpha**");
     assert!(h.session.borrow_mut().advance_vcs_diff(geometry, true));
     h.draw();
-    assert!(h.row(0).contains("alpha"));
+    assert!(h.row(0).starts_with("base"));
+    assert_eq!(
+        h.row(0).chars().skip(24).collect::<String>().trim_end(),
+        "alpha"
+    );
     assert!(!h.row(0).contains("**"));
     assert!(
         !h.session
@@ -339,7 +343,7 @@ fn comparison_temporarily_uses_formatted_view_and_closes_to_latest_source() {
         assert!(state.advance_vcs_diff(geometry, true));
     }
     h.draw();
-    assert_eq!(h.row(0).trim_end(), "**alpha** updated");
+    assert_eq!(h.row(0).trim_end(), "1 **alpha** updated");
     assert!(h.session.borrow().vcs_diff.frame().is_none());
     h.toggle_view();
     assert_eq!(h.row(0).trim_end(), "alpha updated");
@@ -490,18 +494,84 @@ fn normal_line_deletes_use_original_lines_and_undo_in_both_views() {
 }
 
 #[test]
+fn source_scroll_does_not_repeat_a_number_on_the_first_visible_continuation() {
+    let mut h = EditorHarness::new("abcdefghi\nZ", 5, 3);
+    h.toggle_view();
+    assert_eq!(h.row(0), "1 abc");
+    assert_eq!(h.row(1), "  def");
+
+    h.press([Down; 3]);
+    assert_eq!(h.row(0), "  ghi");
+    assert_eq!(h.row(1), "2 Z  ");
+}
+
+#[test]
+fn source_resize_keeps_the_cursor_on_the_same_wide_character_with_or_without_numbers() {
+    let mut h = EditorHarness::new("ab字cd\nz", 8, 6);
+    h.toggle_view();
+    h.press([Right; 2]);
+    for (width, x, y) in [(8, 4, 0), (5, 2, 1), (2, 0, 1), (8, 4, 0)] {
+        h.terminal.backend_mut().resize(width, 6);
+        h.draw();
+        assert_eq!(h.cursor(), Position::new(x, y), "width {width}");
+        assert_eq!(h.terminal.backend().buffer()[(x, y)].symbol(), "字");
+        assert_eq!(
+            h.session.borrow().app.cursor_source(),
+            Some(SourceSpan { start: 2, end: 5 })
+        );
+    }
+}
+
+#[test]
+fn source_search_spans_wraps_but_does_not_match_or_highlight_line_numbers() {
+    let mut h = EditorHarness::new("abcdef\nz", 5, 5);
+    h.toggle_view();
+    let before = h.terminal.backend().buffer().clone();
+    h.type_chars("/cde");
+    h.press([Enter]);
+    assert_eq!(h.session.borrow().app.search_selection(), Some((1, 1)));
+    let after = h.terminal.backend().buffer();
+    for y in 0..3 {
+        for x in 0..5 {
+            assert_eq!(
+                before[(x, y)].style() != after[(x, y)].style(),
+                matches!((x, y), (4, 0) | (2 | 3, 1)),
+                "highlight at ({x}, {y})"
+            );
+        }
+    }
+    h.type_chars("/1");
+    h.press([Enter]);
+    assert_eq!(h.session.borrow().app.search_selection(), None);
+}
+
+#[test]
+fn source_line_number_style_is_distinct_from_text_and_independent_of_the_cursor() {
+    let mut h = EditorHarness::new("aa\nbb", 10, 4);
+    h.toggle_view();
+    let style = h.terminal.backend().buffer()[(0, 1)].style();
+    assert_ne!(style, h.terminal.backend().buffer()[(2, 1)].style());
+    for key in [Down, Up] {
+        h.press([key]);
+        let buffer = h.terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].style(), style);
+        assert_eq!(buffer[(0, 1)].style(), style);
+    }
+}
+
+#[test]
 fn source_vertical_moves_preserve_the_column_across_wraps_and_empty_lines() {
-    let mut h = EditorHarness::new("ABCDEFG\n\n\nWXYZ", 4, 7);
+    let mut h = EditorHarness::new("ABCDEFG\n\n\nWXYZ", 6, 7);
     h.toggle_view();
     h.press([Right, Right]);
     for (key, x, y) in [
-        (Char('j'), 2, 1),
-        (Down, 0, 2),
-        (Char('j'), 0, 3),
-        (Down, 2, 4),
-        (Up, 0, 3),
-        (Char('k'), 0, 2),
-        (Up, 2, 1),
+        (Char('j'), 4, 1),
+        (Down, 2, 2),
+        (Char('j'), 2, 3),
+        (Down, 4, 4),
+        (Up, 2, 3),
+        (Char('k'), 2, 2),
+        (Up, 4, 1),
     ] {
         h.press([key]);
         assert_eq!(h.cursor(), Position::new(x, y), "{key:?}");
@@ -525,18 +595,18 @@ fn source_character_and_word_motions_do_not_target_empty_line_anchors() {
         (&[Down, Char('l')][..], 3),
     ] {
         h.press(keys.iter().copied());
-        assert_eq!(h.cursor(), Position::new(0, y), "{keys:?}");
+        assert_eq!(h.cursor(), Position::new(2, y), "{keys:?}");
     }
     h.press([Up]);
     for find in ['f', 'F'] {
         h.send(Char(find));
         h.press([Char(' ')]);
-        assert_eq!(h.cursor(), Position::new(0, 2));
+        assert_eq!(h.cursor(), Position::new(2, 2));
     }
     h.press([Char('h'), Down]);
-    assert_eq!(h.cursor(), Position::new(0, 1));
+    assert_eq!(h.cursor(), Position::new(2, 1));
     h.press([Char('*')]);
-    assert_eq!(h.cursor(), Position::new(0, 1));
+    assert_eq!(h.cursor(), Position::new(2, 1));
     assert!(h.session.borrow().app.search_query().is_empty());
 }
 
@@ -564,7 +634,7 @@ fn source_line_selection_highlights_and_deletes_real_empty_lines() {
             for x in 0..buffer.area.width {
                 assert_eq!(
                     buffer[(x, row)].modifier.contains(Modifier::REVERSED),
-                    selected && x == 0,
+                    selected && x == 2,
                     "column {x}, row {row}"
                 );
             }
@@ -572,7 +642,7 @@ fn source_line_selection_highlights_and_deletes_real_empty_lines() {
         assert_reversed(&h, 1, true);
         assert_reversed(&h, 2, false);
         h.press([Char('j')]);
-        assert_eq!(h.cursor(), Position::new(0, 2));
+        assert_eq!(h.cursor(), Position::new(2, 2));
         assert_reversed(&h, 1, true);
         assert_reversed(&h, 2, true);
         h.press([Up, Char('x')]);
@@ -613,13 +683,13 @@ fn source_empty_line_allows_dd_and_restores_its_cursor_on_undo_but_ignores_x_and
             h.session.borrow().app.notice(),
             Some("元に戻せる編集がありません")
         );
-        assert_eq!(h.cursor(), Position::new(0, 2));
+        assert_eq!(h.cursor(), Position::new(2, 2));
         h.send(Char('d'));
         h.press([Char('d')]);
         assert_eq!(h.source(), format!("A{newline}{newline}B"));
         h.press([Char('u')]);
         assert_eq!(h.source(), source);
-        assert_eq!(h.cursor(), Position::new(0, 2));
+        assert_eq!(h.cursor(), Position::new(2, 2));
         assert!(!h.session.borrow().app.markdown_dirty());
     }
 }
@@ -800,12 +870,29 @@ fn normal_lua_mapping_toggles_the_same_markdown_handle_in_the_drawn_body() {
         (
             "**字**",
             &[Some("字"), None][..],
-            &[Some("*"), Some("*"), Some("字"), None, Some("*"), Some("*")][..],
+            &[
+                Some("1"),
+                Some(" "),
+                Some("*"),
+                Some("*"),
+                Some("字"),
+                None,
+                Some("*"),
+                Some("*"),
+            ][..],
         ),
         (
             "**x**",
             &[Some("x")][..],
-            &[Some("*"), Some("*"), Some("x"), Some("*"), Some("*")][..],
+            &[
+                Some("1"),
+                Some(" "),
+                Some("*"),
+                Some("*"),
+                Some("x"),
+                Some("*"),
+                Some("*"),
+            ][..],
         ),
     ] {
         let doc = document_from_markdown(Path::new("edit.md"), source.into());

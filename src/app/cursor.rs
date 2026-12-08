@@ -532,7 +532,7 @@ mod tests {
         let source = "xAa太aaxAa";
         let document = TuiMarkdown.render(source, 7);
         let formatted = Layout::new(&document);
-        let raw = Layout::from_source(Arc::new(source.to_owned()), 7);
+        let raw = Layout::from_source(Arc::new(source.to_owned()), 9); // 7 text columns
         for layout in [&formatted, &raw] {
             let mut app = viewer(source, layout);
             let grid = layout.cursor_grid().unwrap();

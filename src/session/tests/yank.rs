@@ -107,6 +107,27 @@ fn successful_deletes_set_kind_but_an_unsafe_cut_does_not_replace_it() {
 }
 
 #[test]
+fn source_visual_line_yank_omits_the_gutter_and_soft_wraps() {
+    let mut h = EditorHarness::new("abcdef\r\nz", 5, 5);
+    h.toggle_view();
+    h.press([Down, Char('V')]);
+    assert_eq!(h.row(0), "1 abc");
+    assert_eq!(h.row(1), "  def");
+    let buffer = h.terminal.backend().buffer();
+    for y in 0..3 {
+        for x in 0..5 {
+            assert_eq!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                y < 2 && x >= 2,
+                "selection at ({x}, {y})"
+            );
+        }
+    }
+    h.press([Char('y')]);
+    assert_eq!(register(&h), Some(("abcdef\r\n".into(), true)));
+}
+
+#[test]
 fn linewise_yank_targets_physical_lines_including_real_empty_lines() {
     let mut h = EditorHarness::new("**long long**\r\n\r\nlast", 5, 5);
     yy(&mut h);
