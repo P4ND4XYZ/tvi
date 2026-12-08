@@ -179,12 +179,17 @@ fn keeps_independent_styles_when_the_change_count_is_zero_and_returns_to_one_pan
 #[test]
 fn visits_a_deletion_without_a_working_cursor_and_keeps_the_stop_on_resize()
 -> Result<(), Box<dyn Error>> {
-    let demo = Demo::new(
+    let mut demo = Demo::new(
         "first\n\nleft only\n\nmiddle\n\nold\n\nlast\n\ntail",
         "first\n\nmiddle\n\nnew\n\nlast\n\ntail",
     );
     let mut terminal = Terminal::new(TestBackend::new(27, 4))?;
     demo.paint(&mut terminal)?;
+    demo.press(27, [KeyCode::Char('y'), KeyCode::Char('y')]);
+    assert_eq!(
+        demo.session.borrow().app.register_contents(),
+        Some(("first\n", true))
+    );
     assert!(!demo.step(Direction::Backward));
     assert!(demo.step(Direction::Forward));
     for (width, height) in [(27, 4), (19, 3)] {
@@ -196,6 +201,13 @@ fn visits_a_deletion_without_a_working_cursor_and_keeps_the_stop_on_resize()
         assert_eq!(buffer[(split - 1, 0)].symbol(), "-");
         assert!(row(buffer, split..width, 0).trim().is_empty());
         assert_eq!(demo.session.cursor_position(BODY_VIEW)?, None);
+        use KeyCode::Char;
+        demo.press(width, [Char('v'), Char('y'), Char('y')]);
+        assert_eq!(demo.session.borrow().app.mode(), Mode::Normal);
+        assert_eq!(
+            demo.session.borrow().app.register_contents(),
+            Some(("first\n", true))
+        );
     }
     assert!(demo.step(Direction::Forward));
     demo.paint(&mut terminal)?;
@@ -348,18 +360,8 @@ fn following_a_working_link_saves_the_departure_position_not_the_open_position()
     Ok(())
 }
 
-#[derive(Clone, Default)]
-struct Clipboard(Rc<RefCell<String>>);
-
-impl clipboard::ClipboardWriter for Clipboard {
-    fn write_text(&mut self, text: &str) -> Result<(), String> {
-        text.clone_into(&mut self.0.borrow_mut());
-        Ok(())
-    }
-}
-
 #[test]
-fn input_search_copy_links_and_source_scroll_use_only_the_working_pane()
+fn input_search_yank_links_and_source_scroll_use_only_the_working_pane()
 -> Result<(), Box<dyn Error>> {
     use KeyCode::{Char, Enter};
     let width = 48;
@@ -367,8 +369,6 @@ fn input_search_copy_links_and_source_scroll_use_only_the_working_pane()
         "start\n\n[Foreign](left.md)\n\n[Working](right.md)\n\nend",
         "start\n\n[Working](right.md)\n\nend",
     );
-    let clipboard = Clipboard::default();
-    demo.session.borrow_mut().clipboard = Box::new(clipboard.clone());
     let mut terminal = Terminal::new(TestBackend::new(width, 10))?;
     demo.paint(&mut terminal)?;
     demo.press(width, "/Foreign".chars().map(Char).chain([Enter]));
@@ -397,7 +397,12 @@ fn input_search_copy_links_and_source_scroll_use_only_the_working_pane()
     demo.session.scroll_to_line(BODY_VIEW, 1)?;
     demo.paint(&mut terminal)?;
     demo.press(width, [Char('V'), Char('j'), Char('y')]);
-    assert_eq!(&*clipboard.0.borrow(), "start\n\nWorking (right.md)\n");
+    assert_eq!(
+        demo.session.borrow().app.register_contents(),
+        Some(("start\n\n[Working](right.md)\n", true))
+    );
+    demo.press(width, [Char('p')]);
+    assert!(!demo.session.borrow().app.markdown_dirty());
     assert_eq!(demo.session.borrow().app.mode(), Mode::Normal);
     Ok(())
 }

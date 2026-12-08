@@ -3,8 +3,9 @@ use std::ops::Range;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    Action, App, Mode, ViewRows,
+    Action, App, CursorCell, EditedPosition, Mode, ViewRows,
     edit::{InsertKind, LineDelete},
+    register::Register,
 };
 
 const READ_ONLY: &str = "このビューは編集できません";
@@ -88,6 +89,7 @@ impl App {
             (Mode::Normal, Action::StartInsert(kind)) => self.begin_source_insert(rows, kind),
             (Mode::Normal | Mode::Visual, Action::DeleteSource) => self.delete_source(rows),
             (Mode::Normal, Action::DeleteSourceLine(kind)) => self.delete_source_line(rows, kind),
+            (Mode::Normal, Action::PutSource) => self.put_source(rows),
             (Mode::Normal, Action::UndoEdit) => {
                 if self.document.markdown_mut().unwrap().edit.undo() {
                     self.source_changed();
@@ -189,18 +191,93 @@ impl App {
         }
     }
 
+    // No snapping: a generated row or a hidden cursor is not an edit target.
+    fn visible_source_cell(&self, rows: &impl ViewRows) -> Option<CursorCell> {
+        let cell = self.cursor_cell(rows.cursor_grid()?)?;
+        let top = self.viewport.top;
+        (top..top + self.viewport.height)
+            .contains(&cell.row)
+            .then_some(cell)
+    }
+
+    pub(super) fn yank_line(&mut self, rows: &impl ViewRows) {
+        let text = self.visible_source_cell(rows).and_then(|cell| {
+            self.document
+                .markdown()?
+                .edit
+                .line_text(cell.source.start..cell.source.end)
+        });
+        if let Some(text) = text {
+            self.register = Some(Register::Line(text.to_owned()));
+            self.clear_notice_if(UNSAFE);
+        } else if self.document.markdown().is_some() {
+            self.set_notice(UNSAFE.into());
+        }
+    }
+
+    pub(super) fn yank_visual(&mut self) {
+        let text = self.visual_source().and_then(|span| {
+            let text = self.document.markdown()?.text();
+            if !boundary(text, span.start) || !boundary(text, span.end) {
+                return None;
+            }
+            text.get(span.start..span.end)
+                .filter(|text| !text.is_empty())
+        });
+        if let Some(text) = text {
+            self.register = Some(Register::new(text.to_owned(), self.visual_line()));
+            self.leave_visual();
+            self.clear_notice_if(UNSAFE);
+        } else {
+            self.set_notice(UNSAFE.into());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_contents(&self) -> Option<(&str, bool)> {
+        let register = self.register.as_ref()?;
+        Some((register.text(), matches!(register, Register::Line(_))))
+    }
+
+    fn put_source(&mut self, rows: &impl ViewRows) {
+        let Some(register) = self.register.as_ref() else {
+            return;
+        };
+        let target = self
+            .visible_source_cell(rows)
+            .filter(|cell| {
+                matches!(register, Register::Line(_)) || cell.editable || cell.is_line_anchor()
+            })
+            .map(|cell| cell.source.start..cell.source.end);
+        if self
+            .document
+            .markdown_mut()
+            .unwrap()
+            .edit
+            .put(target, register)
+        {
+            self.source_changed();
+            if let Some(position) = &mut self.edited_position {
+                position.prefer_source_line = true;
+            }
+        } else {
+            self.set_notice(UNSAFE.into());
+        }
+    }
+
     fn delete_source(&mut self, rows: &impl ViewRows) {
         self.sync_cursor(rows);
+        let linewise = self.visual_line();
         let deleted = if self.mode == Mode::Visual {
             let ranges = self.visual_source().and_then(|span| {
-                if self.visual_line() {
+                if linewise {
                     Some(vec![span.start..span.end])
                 } else {
                     rows.cursor_grid()?.selected_edit_ranges(span)
                 }
             });
             let at = self.cursor_source().map(|span| span.start);
-            let at = if self.visual_line() {
+            let at = if linewise {
                 at.and_then(|at| {
                     self.document.markdown().map(|md| {
                         if boundary(md.text(), at) {
@@ -213,7 +290,7 @@ impl App {
             } else {
                 at
             };
-            at.zip(ranges).is_some_and(|(at, ranges)| {
+            at.zip(ranges).and_then(|(at, ranges)| {
                 self.document
                     .markdown_mut()
                     .unwrap()
@@ -221,7 +298,7 @@ impl App {
                     .delete_ranges(at, &ranges)
             })
         } else {
-            self.deletable_grapheme(rows).is_some_and(|span| {
+            self.deletable_grapheme(rows).and_then(|span| {
                 self.document
                     .markdown_mut()
                     .unwrap()
@@ -229,7 +306,8 @@ impl App {
                     .delete_grapheme(span.start)
             })
         };
-        if deleted {
+        if let Some(text) = deleted {
+            self.register = Some(Register::new(text, linewise));
             self.leave_visual();
             self.source_changed();
         } else {
@@ -238,18 +316,15 @@ impl App {
     }
 
     fn delete_source_line(&mut self, rows: &impl ViewRows, kind: LineDelete) {
-        let top = self.viewport.top;
-        // Don't snap an absent or hidden cursor to a nearby line for a deletion.
-        let target = rows
-            .cursor_grid()
-            .and_then(|grid| self.cursor_cell(grid))
-            .filter(|cell| (top..top + self.viewport.height).contains(&cell.row))
+        let target = self
+            .visible_source_cell(rows)
             .filter(|cell| kind == LineDelete::Whole || cell.editable)
             .map(|cell| cell.source.start..cell.source.end);
         let deleted = target
             .zip(self.document.markdown_mut())
-            .is_some_and(|(target, md)| md.edit.delete_line(target, kind));
-        if deleted {
+            .and_then(|(target, md)| md.edit.delete_line(target, kind));
+        if let Some(text) = deleted {
+            self.register = Some(Register::new(text, kind == LineDelete::Whole));
             self.source_changed();
         } else {
             self.set_notice(UNSAFE.into());
@@ -264,7 +339,10 @@ impl App {
     }
 
     fn revisit_edit_position(&mut self) {
-        self.edited_position = self.document.markdown().map(|md| md.edit.caret());
+        self.edited_position = self.document.markdown().map(|md| EditedPosition {
+            byte: md.edit.caret(),
+            prefer_source_line: false,
+        });
         self.viewport.line_target = None;
         self.cursor = super::cursor::Cursor::default();
     }

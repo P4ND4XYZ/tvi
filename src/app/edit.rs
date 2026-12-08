@@ -2,6 +2,8 @@ use std::{ops::Range, sync::Arc};
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+use super::register::Register;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InsertKind {
     Before,
@@ -213,31 +215,31 @@ impl EditBuffer {
 
     /// Normal-mode x for one source grapheme. Does not delete a line break.
     /// For a rendered cell without a one-to-one mapping, use resolved ranges.
-    pub(crate) fn delete_grapheme(&mut self, at: usize) -> bool {
+    pub(crate) fn delete_grapheme(&mut self, at: usize) -> Option<String> {
         let text = self.shared_text();
         if at >= text.len() || !is_boundary(text, at) {
-            return false;
+            return None;
         }
         let end = next_boundary(text, at);
         if matches!(&text[at..end], "\n" | "\r\n") {
-            return false;
+            return None;
         }
         self.delete_ranges(at, std::slice::from_ref(&(at..end)))
     }
 
+    /// Borrow the original bytes of the physical line targeted by dd.
+    pub(super) fn line_text(&self, target: Range<usize>) -> Option<&str> {
+        let text = self.shared_text();
+        let line = Line::for_target(text, &target, true)?;
+        text.get(line.start..line.next)
+            .filter(|text| !text.is_empty())
+    }
+
     /// Delete a source line or its suffix, using the source span of the cursor.
-    pub(crate) fn delete_line(&mut self, target: Range<usize>, kind: LineDelete) -> bool {
+    pub(crate) fn delete_line(&mut self, target: Range<usize>, kind: LineDelete) -> Option<String> {
         let text = self.shared_text();
         let at = target.start;
-        if at > target.end || !text.is_char_boundary(at) || !text.is_char_boundary(target.end) {
-            return false;
-        }
-        let line = Line::at(text, at);
-        if target.is_empty()
-            && !(kind == LineDelete::Whole && at == line.start && at == line.end && at < line.next)
-        {
-            return false;
-        }
+        let line = Line::for_target(text, &target, kind == LineDelete::Whole)?;
         let (at, range) = match kind {
             LineDelete::Whole => {
                 // Like a VISUAL line deletion, the line itself is still a
@@ -250,7 +252,7 @@ impl EditBuffer {
                 (at, line.start..line.next)
             }
             LineDelete::ToEnd if target.end <= line.end => (at, at..line.end),
-            LineDelete::ToEnd => return false,
+            LineDelete::ToEnd => return None,
         };
         self.delete_ranges(at, std::slice::from_ref(&range))
     }
@@ -258,8 +260,8 @@ impl EditBuffer {
     /// Delete exactly the union of the given source ranges in one undo step.
     /// Reject the entire edit if any endpoint is invalid. Sort and merge
     /// overlaps without filling gaps between ranges (e.g. Markdown delimiters).
-    /// On success, the caret goes to the first deletion; undo restores 'at'.
-    pub(crate) fn delete_ranges(&mut self, at: usize, ranges: &[Range<usize>]) -> bool {
+    /// On success, return the removed bytes in source order. Undo restores the caret to at.
+    pub(crate) fn delete_ranges(&mut self, at: usize, ranges: &[Range<usize>]) -> Option<String> {
         let text = self.shared_text();
         if self.insert_start.is_some()
             || !is_boundary(text, at)
@@ -267,7 +269,7 @@ impl EditBuffer {
                 r.start > r.end || !is_boundary(text, r.start) || !is_boundary(text, r.end)
             })
         {
-            return false;
+            return None;
         }
 
         let mut ranges: Vec<_> = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
@@ -282,17 +284,67 @@ impl EditBuffer {
                 merged.push(r);
             }
         }
-        let Some(first) = merged.first() else {
-            return false;
-        };
-        let start = first.start;
+        let start = merged.first()?.start;
+        let removed = merged.iter().map(|range| &text[range.clone()]).collect();
         self.current.caret = at;
         self.undo.push(self.current.clone());
         let text = Arc::make_mut(&mut self.current.text);
         for r in merged.into_iter().rev() {
             text.replace_range(r, "");
         }
-        self.current.caret = boundary_after_deletion(text, start);
+        self.current.caret = boundary_at_or_before(text, start);
+        self.vertical_column = None;
+        Some(removed)
+    }
+
+    /// Insert at a resolved source target, in one normal-mode undo transaction.
+    pub(super) fn put(&mut self, target: Option<Range<usize>>, register: &Register) -> bool {
+        let text = self.shared_text();
+        let payload = register.text();
+        if self.insert_start.is_some() || payload.is_empty() {
+            return false;
+        }
+        let (undo_at, at, prefix, suffix) = if text.is_empty() {
+            (0, 0, "", "")
+        } else {
+            let Some(target) = target else {
+                return false;
+            };
+            let Some(line) = Line::for_target(text, &target, true) else {
+                return false;
+            };
+            let undo_at = boundary_at_or_before(text, target.start);
+            match register {
+                Register::Character(_)
+                    if target.end <= line.end
+                        && is_boundary(text, target.start)
+                        && is_boundary(text, target.end) =>
+                {
+                    (undo_at, target.end, "", "")
+                }
+                Register::Character(_) => return false,
+                Register::Line(_) => {
+                    let newline = self.newline(&line);
+                    let prefix = if line.end == line.next { newline } else { "" };
+                    let suffix = if line.next < text.len() && !payload.ends_with('\n') {
+                        newline
+                    } else {
+                        ""
+                    };
+                    (undo_at, line.next, prefix, suffix)
+                }
+            }
+        };
+
+        let mut inserted = String::with_capacity(prefix.len() + payload.len() + suffix.len());
+        inserted.push_str(prefix);
+        inserted.push_str(payload);
+        inserted.push_str(suffix);
+        self.current.caret = undo_at;
+        self.undo.push(self.current.clone());
+        let text = Arc::make_mut(&mut self.current.text);
+        text.insert_str(at, &inserted);
+        self.current.caret = boundary_at_or_before(text, at + prefix.len() + put_cursor(register));
         self.vertical_column = None;
         true
     }
@@ -321,7 +373,7 @@ impl EditBuffer {
         text.replace_range(range, replacement);
         // The replacement may join adjacent clusters across the edit seam.
         self.current.caret = if replacement.is_empty() {
-            boundary_after_deletion(text, at)
+            boundary_at_or_before(text, at)
         } else if is_boundary(text, at) {
             at
         } else {
@@ -347,6 +399,20 @@ struct Line {
 }
 
 impl Line {
+    fn for_target(text: &str, target: &Range<usize>, allow_empty: bool) -> Option<Self> {
+        let at = target.start;
+        if at > target.end || !text.is_char_boundary(at) || !text.is_char_boundary(target.end) {
+            return None;
+        }
+        let line = Self::at(text, at);
+        if target.is_empty()
+            && !(allow_empty && at == line.start && at == line.end && at < line.next)
+        {
+            return None;
+        }
+        Some(line)
+    }
+
     fn at(text: &str, at: usize) -> Self {
         let bytes = text.as_bytes();
         let start = bytes[..at]
@@ -370,6 +436,21 @@ impl Line {
     }
 }
 
+fn put_cursor(register: &Register) -> usize {
+    let text = register.text();
+    match register {
+        Register::Line(_) => text[..Line::at(text, 0).end]
+            .grapheme_indices(true)
+            .find(|(_, g)| !g.starts_with(char::is_whitespace))
+            .map_or(0, |(offset, _)| offset),
+        Register::Character(_) if !text.contains('\n') => text
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(offset, _)| offset),
+        Register::Character(_) => 0,
+    }
+}
+
 fn is_boundary(text: &str, at: usize) -> bool {
     text.is_char_boundary(at)
         && GraphemeCursor::new(at, text.len(), true).is_boundary(text, 0) == Ok(true)
@@ -389,7 +470,7 @@ fn next_boundary(text: &str, at: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-fn boundary_after_deletion(text: &str, at: usize) -> usize {
+fn boundary_at_or_before(text: &str, at: usize) -> usize {
     if is_boundary(text, at) {
         at
     } else {
@@ -399,6 +480,7 @@ fn boundary_after_deletion(text: &str, at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::Register;
     use super::{CaretMotion, EditBuffer, InsertKind, LineDelete};
     use std::sync::Arc;
 
@@ -490,8 +572,8 @@ mod tests {
     #[test]
     fn empty_source_accepts_plain_insert_and_rejects_empty_deletes() {
         let mut edit = buffer("");
-        assert!(!edit.delete_grapheme(0));
-        assert!(!edit.delete_ranges(0, &[]));
+        assert!(edit.delete_grapheme(0).is_none());
+        assert!(edit.delete_ranges(0, &[]).is_none());
         assert!(edit.begin_insert(0, InsertKind::Before));
         assert!(!edit.backspace());
         assert!(!edit.insert_char('\n'));
@@ -517,7 +599,10 @@ mod tests {
     #[test]
     fn an_unterminated_line_keeps_the_original_style_after_delete_all() {
         let mut edit = buffer("a\r\n");
-        assert!(edit.delete_ranges(0, std::slice::from_ref(&(0..3))));
+        assert!(
+            edit.delete_ranges(0, std::slice::from_ref(&(0..3)))
+                .is_some()
+        );
         assert!(edit.begin_insert(0, InsertKind::Before));
         assert!(edit.enter());
         assert_state(&edit, "\r\n", 2);
@@ -609,11 +694,11 @@ mod tests {
     #[test]
     fn delete_grapheme_skips_line_break_and_eof_and_undo_restores_caret() {
         let mut edit = buffer("か\u{3099}👩‍💻\r\n");
-        assert!(!edit.delete_grapheme(17));
-        assert!(!edit.delete_grapheme(19));
-        assert!(edit.delete_grapheme(6));
+        assert!(edit.delete_grapheme(17).is_none());
+        assert!(edit.delete_grapheme(19).is_none());
+        assert!(edit.delete_grapheme(6).is_some());
         assert_state(&edit, "か\u{3099}\r\n", 6);
-        assert!(edit.delete_grapheme(0));
+        assert!(edit.delete_grapheme(0).is_some());
         assert_state(&edit, "\r\n", 0);
         assert!(edit.undo());
         assert_state(&edit, "か\u{3099}\r\n", 0);
@@ -633,7 +718,10 @@ mod tests {
                 (LineDelete::ToEnd, format!("h{ending}a{ending}tail"), at),
             ] {
                 let mut edit = buffer(&source);
-                assert!(edit.delete_line(at..at + "か\u{3099}".len(), kind));
+                assert!(
+                    edit.delete_line(at..at + "か\u{3099}".len(), kind)
+                        .is_some()
+                );
                 assert_state(&edit, &expected, caret);
                 assert!(edit.undo());
                 assert_state(&edit, &source, at);
@@ -656,29 +744,35 @@ mod tests {
                 source.len(),
                 source.len() + 1,
             ] {
-                assert!(!edit.delete_line(invalid..invalid, LineDelete::Whole));
+                assert!(
+                    edit.delete_line(invalid..invalid, LineDelete::Whole)
+                        .is_none()
+                );
             }
             if ending == "\r\n" {
-                assert!(!edit.delete_line(at + 1..at + 1, LineDelete::Whole));
+                assert!(
+                    edit.delete_line(at + 1..at + 1, LineDelete::Whole)
+                        .is_none()
+                );
             }
-            assert!(!edit.delete_line(at + 1..at, LineDelete::Whole));
-            assert!(!edit.delete_line(at..at, LineDelete::ToEnd));
+            assert!(edit.delete_line(at + 1..at, LineDelete::Whole).is_none());
+            assert!(edit.delete_line(at..at, LineDelete::ToEnd).is_none());
             assert_state(&edit, &source, 0);
             assert!(!edit.undo());
-            assert!(edit.delete_line(at..at, LineDelete::Whole));
+            assert!(edit.delete_line(at..at, LineDelete::Whole).is_some());
             assert_state(&edit, &format!("あ{ending}B{ending}"), at);
             assert!(edit.undo());
             assert_state(&edit, &source, at);
             assert!(!edit.undo());
         }
-        assert!(!buffer("").delete_line(0..0, LineDelete::Whole));
+        assert!(buffer("").delete_line(0..0, LineDelete::Whole).is_none());
     }
 
     #[test]
     fn line_deletes_do_not_consume_the_preceding_line_ending_at_eof() {
         for (kind, expected) in [(LineDelete::Whole, "h\r\n"), (LineDelete::ToEnd, "h\r\na")] {
             let mut edit = buffer("h\r\nab");
-            assert!(edit.delete_line(4..5, kind));
+            assert!(edit.delete_line(4..5, kind).is_some());
             assert_eq!(edit.shared_text().as_str(), expected);
         }
     }
@@ -688,7 +782,7 @@ mod tests {
         let source = "か\u{3099}\r\nlast";
         let mut edit = buffer(source);
         for target in [3..6, 6..8, 6..6] {
-            assert!(!edit.delete_line(target, LineDelete::ToEnd));
+            assert!(edit.delete_line(target, LineDelete::ToEnd).is_none());
             assert_state(&edit, source, 0);
         }
         assert!(!edit.undo());
@@ -698,7 +792,11 @@ mod tests {
     fn disjoint_and_overlapping_ranges_delete_only_owned_source_bytes() {
         let source = "**猫a**と[犬](link)\r\n";
         let mut edit = buffer(source);
-        assert!(edit.delete_ranges(12, &[12..15, 5..6, 2..6, 12..15]));
+        assert_eq!(
+            edit.delete_ranges(12, &[12..15, 5..6, 2..6, 12..15])
+                .as_deref(),
+            Some("猫a犬")
+        );
         assert_state(&edit, "****と[](link)\r\n", 2);
         assert!(edit.undo());
         assert_state(&edit, source, 12);
@@ -711,22 +809,71 @@ mod tests {
         let mut edit = buffer(source);
         for invalid in [1, 3, 7, 10] {
             assert!(!edit.begin_insert(invalid, InsertKind::Before));
-            assert!(!edit.delete_grapheme(invalid));
-            assert!(!edit.delete_ranges(0, &[8..9, 0..invalid]));
+            assert!(edit.delete_grapheme(invalid).is_none());
+            assert!(edit.delete_ranges(0, &[8..9, 0..invalid]).is_none());
             assert_state(&edit, source, 0);
         }
         assert!(!edit.undo());
-        assert!(edit.delete_ranges(8, std::slice::from_ref(&(6..8))));
+        assert!(
+            edit.delete_ranges(8, std::slice::from_ref(&(6..8)))
+                .is_some()
+        );
         assert_state(&edit, "か\u{3099}a", 6);
     }
 
     #[test]
     fn deleting_across_a_new_grapheme_seam_moves_caret_to_its_start() {
         let mut edit = buffer("か\n\u{3099}");
-        assert!(edit.delete_ranges(3, std::slice::from_ref(&(3..4))));
+        assert!(
+            edit.delete_ranges(3, std::slice::from_ref(&(3..4)))
+                .is_some()
+        );
         assert_state(&edit, "か\u{3099}", 0);
         assert!(edit.undo());
         assert_state(&edit, "か\n\u{3099}", 3);
+    }
+
+    #[test]
+    fn linewise_put_only_synthesizes_necessary_destination_separators() {
+        for (source, target, payload, expected, caret) in [
+            (
+                "a\r\nb\nc",
+                0..1,
+                "  x\ny\r\nz",
+                "a\r\n  x\ny\r\nz\r\nb\nc",
+                5,
+            ),
+            ("a\r\nb\nc", 3..4, "x\r\ny", "a\r\nb\nx\r\ny\nc", 5),
+            ("a\r\nb\nc", 5..6, "z\n", "a\r\nb\nc\r\nz\n", 8),
+            ("", 0..0, "\r\nx", "\r\nx", 0),
+            ("\r\n", 0..0, " \t", "\r\n \t", 2),
+        ] {
+            let mut edit = buffer(source);
+            let before = target.start;
+            assert!(edit.put(Some(target), &Register::Line(payload.into())));
+            assert_state(&edit, expected, caret);
+            assert!(edit.undo());
+            assert_state(&edit, source, before);
+            assert!(!edit.undo());
+        }
+    }
+
+    #[test]
+    fn characterwise_put_preserves_multiline_bytes_and_normalizes_a_joined_grapheme() {
+        for (source, target, payload, expected, caret) in [
+            ("ab", Some(0..1), "字\r\ne\u{301}", "a字\r\ne\u{301}b", 1),
+            ("\r\nb", Some(0..0), "界", "界\r\nb", 0),
+            ("", None, "e\u{301}界", "e\u{301}界", 3),
+            ("ab", Some(0..1), "\u{301}", "a\u{301}b", 0),
+        ] {
+            let mut edit = buffer(source);
+            let before = target.as_ref().map_or(0, |target| target.start);
+            assert!(edit.put(target, &Register::Character(payload.into())));
+            assert_state(&edit, expected, caret);
+            assert!(edit.undo());
+            assert_state(&edit, source, before);
+            assert!(!edit.undo());
+        }
     }
 
     #[test]
@@ -742,7 +889,7 @@ mod tests {
         assert!(edit.finish_insert());
         edit.mark_saved();
         assert!(!edit.is_dirty());
-        assert!(edit.delete_grapheme(1));
+        assert!(edit.delete_grapheme(1).is_some());
         assert!(edit.is_dirty());
         assert!(edit.undo());
         assert!(!edit.is_dirty());
@@ -759,7 +906,7 @@ mod tests {
     #[test]
     fn reload_replaces_saved_contents_and_clears_history_and_insert_session() {
         let mut edit = buffer("ab");
-        assert!(edit.delete_grapheme(0));
+        assert!(edit.delete_grapheme(0).is_some());
         assert!(edit.begin_insert(0, InsertKind::Before));
         assert!(edit.insert_char('c'));
         let reloaded = Arc::new("external\r\n".to_owned());

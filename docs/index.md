@@ -9,10 +9,10 @@ tviは端末でMarkdownを閲覧・編集・保存できるビューアです。
 | 文書 | 説明 |
 |---|---|
 | [Markdown表示](features/markdown.md) | 整形表示と原稿表示の切り替え、UTF-8ファイルの読み込み・自動再読み込み、折り返し、ローカル画像とMermaidの図、起動時のエラー |
-| [Markdownの編集と保存](features/editing.md) | 原稿の挿入・削除・取り消し、保存、未保存の変更と外部更新の扱い |
+| [Markdownの編集と保存](features/editing.md) | 原稿の挿入・削除・取り消し、ヤンクと貼り付け、保存、未保存の変更と外部更新の扱い |
 | [Markdownの差分表示](features/vcs-diff.md) | チェックアウト版と作業ファイルを並べ、意味のある変更箇所を確認する |
 | [文書内の移動](features/navigation.md) | Markdownの本文カーソル、同じ表示行内の文字への移動、語・空白区切りの移動、スクロール、リサイズ時の閲覧位置の保持 |
-| [動作モードと入力](features/modes.md) | NORMAL、VISUAL、INSERT、COMMAND、SEARCHの役割と切り替え、Markdownの文字選択・行選択とコピー |
+| [動作モードと入力](features/modes.md) | NORMAL、VISUAL、INSERT、COMMAND、SEARCHの役割と切り替え、Markdownの文字選択・行選択 |
 | [検索](features/search.md) | 文字列検索、カーソル下の語・選択本文の検索、移動とハイライト |
 | [コマンドと終了](features/commands.md) | 保存、再読み込み、終了、ヘルプ、検索ハイライトの解除、Luaで追加したコマンド、コマンドエラー |
 | [状態表示とヘルプ](features/status-help.md) | モードや閲覧位置の表示とキー一覧 |

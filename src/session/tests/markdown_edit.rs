@@ -10,6 +10,8 @@ use ratatui::{
 
 #[path = "edit_files.rs"]
 mod edit_files;
+#[path = "yank.rs"]
+mod yank;
 
 #[test]
 fn markdown_source_j_stops_on_a_real_empty_line() {

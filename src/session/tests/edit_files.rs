@@ -734,3 +734,59 @@ fn disk_confirmation_owns_float_input_and_host_navigation_until_dismissed() {
     h.press([Esc]);
     assert_eq!(h.source(), "éoriginal");
 }
+
+#[test]
+fn unnamed_register_survives_navigation_reload_and_save() {
+    let (dir, _, mut h) = open("**copy**");
+    let target = dir.path().join("target.md");
+    fs::write(&target, "").unwrap();
+    assert!(!h.send(Char('y')));
+    h.press([Char('y')]);
+    h.session.open_file(BODY_VIEW, &target).unwrap();
+    h.draw();
+    h.press([Char('p')]);
+    assert_eq!(h.source(), "**copy**");
+    command(&mut h, "w");
+    assert_eq!(fs::read(&target).unwrap(), b"**copy**");
+    fs::write(&target, "latest\r\nnext").unwrap();
+    command(&mut h, "e!");
+    h.session.scroll_to_line(BODY_VIEW, 1).unwrap();
+    h.draw();
+    h.press([Char('p')]);
+    command(&mut h, "w");
+    assert_eq!(fs::read(&target).unwrap(), b"latest\r\n**copy**\r\nnext");
+    h.press([Char('u')]);
+    assert_eq!(h.source(), "latest\r\nnext");
+    h.press([Char('p')]);
+    assert_eq!(h.source(), "latest\r\n**copy**\r\nnext");
+}
+
+#[test]
+fn register_put_cannot_edit_through_a_pending_write_confirmation() {
+    let (_dir, path, mut h) = open("body");
+    h.type_chars("vy");
+    edit(&mut h);
+    fs::write(&path, "external").unwrap();
+    command(&mut h, "w");
+    assert_eq!(prompt(&h), Some(WRITE_PROMPT));
+    h.send(Char('p'));
+    assert_eq!(prompt(&h), Some(WRITE_PROMPT));
+    assert_eq!(h.source(), "ébody");
+    h.press([Esc, Char('p')]);
+    assert_eq!(h.source(), "ébbody");
+}
+
+#[test]
+fn terminal_paste_and_backspace_do_not_overwrite_the_register() {
+    let (_dir, _, mut h) = open("AB");
+    h.type_chars("vyi");
+    let mut terminal = VecDeque::new();
+    assert!(input_step(
+        &mut h,
+        false,
+        &mut terminal,
+        Some(Event::Paste("12".into()))
+    ));
+    h.press([Backspace, Esc, Char('p')]);
+    assert_eq!(h.source(), "1AAB");
+}

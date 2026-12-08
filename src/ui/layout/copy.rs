@@ -3,7 +3,7 @@ use std::{ops::Range, sync::Arc};
 use super::Layout;
 use crate::markdown::{RenderedMarkdown, SourceSpan, TableLine};
 
-/// Copy text together with the display byte runs that contributed to it.
+/// Track searchable text together with the display byte runs that contributed to it.
 #[derive(Default)]
 struct BodyText {
     text: String,
@@ -92,32 +92,6 @@ fn overlapping_starts<'a>(text: &'a str, query: &'a str) -> impl Iterator<Item =
 }
 
 impl Layout<'_> {
-    /// 選択された書記素は実際のレイアウトから、順序と区切りは折り返し前の本文から得る。
-    pub(crate) fn visual_copy_text(
-        &self,
-        selection: SourceSpan,
-        linewise: bool,
-        trailing_newline: bool,
-    ) -> String {
-        if let Some(raw) = &self.raw {
-            let bytes = raw.selection(selection);
-            let text = &raw.text[bytes];
-            return if linewise && !trailing_newline {
-                text.strip_suffix("\r\n")
-                    .or_else(|| text.strip_suffix('\n'))
-                    .unwrap_or(text)
-                    .to_owned()
-            } else {
-                text.to_owned()
-            };
-        }
-        let mut body = self.selected_body(selection, linewise).text;
-        if !body.is_empty() && linewise && trailing_newline {
-            body.push('\n');
-        }
-        body
-    }
-
     pub(super) fn selection_query(
         &self,
         span: SourceSpan,
@@ -154,7 +128,7 @@ impl Layout<'_> {
         let mut cells: Vec<_> = grid.in_rows(0, usize::MAX).iter().collect();
         cells.sort_unstable_by_key(|cell| cell.search_start);
         let display: Arc<[Range<usize>]> = body.runs.iter().map(|(r, d)| *d..d + r.len()).collect();
-        // Exclude decoration, including a selectable fallback image path removed by copy.
+        // Exclude decoration, including a selectable fallback image path omitted from the searchable body.
         let mut run = 0;
         cells.retain(|cell| {
             while run < display.len() && display[run].end <= cell.search_start {
@@ -380,173 +354,4 @@ fn join_text(text: &str, selected: &[Range<usize>], base: usize) -> BodyText {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        markdown::{MarkdownRenderer, tui_markdown::TuiMarkdown},
-        terminal::ImageMode,
-    };
-
-    fn span(source: &str, part: &str) -> SourceSpan {
-        let start = source.find(part).unwrap();
-        SourceSpan {
-            start,
-            end: start + part.len(),
-        }
-    }
-
-    #[test]
-    fn visible_links_include_delimiters_only_when_the_selection_crosses_them() {
-        let source = "[使い方](guide.md) [同名](guide.md)";
-        let document = TuiMarkdown.render(source, 7);
-        let layout = Layout::new(&document);
-        for (part, expected) in [
-            ("使い方", "使い方"),
-            ("guide.md", "guide.md"),
-            ("使い方](guide.md", "使い方 (guide.md)"),
-            ("方](gui", "方 (gui"),
-            ("de.md) [同", "de.md) 同"),
-            (source, "使い方 (guide.md) 同名 (guide.md)"),
-        ] {
-            assert_eq!(
-                layout.visual_copy_text(span(source, part), false, false),
-                expected,
-                "{part}"
-            );
-        }
-    }
-
-    #[test]
-    fn tables_copy_in_logical_cell_order_with_empty_fields_and_partial_endpoints() {
-        let source =
-            "| A | B | C |\r\n|---|---|---|\r\n| | ten│letters | |\r\n| last | | fin |\r\n";
-        let document = TuiMarkdown.render(source, 15);
-        for width in [15, 80] {
-            let layout = Layout::at_width(&document, width);
-            for (part, linewise, expected) in [
-                (source, true, "A\tB\tC\n\tten│letters\t\nlast\t\tfin\n"),
-                ("B | C |\r\n|---|---|---|\r\n| | ten", false, "B\tC\n\tten"),
-                (
-                    "n│letters | |\r\n| last | | fi",
-                    false,
-                    "n│letters\t\nlast\t\tfi",
-                ),
-                ("│let", false, "│let"),
-                ("| | ten│letters | |\r\n", true, "\tten│letters\t\n"),
-            ] {
-                assert_eq!(
-                    layout.visual_copy_text(span(source, part), linewise, linewise),
-                    expected,
-                    "width {width}, {part}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn single_column_table_keeps_an_empty_record_between_selected_rows() {
-        let source = "| title |\n| --- |\n| |\n| last |\n";
-        let document = TuiMarkdown.render(source, 16);
-        let layout = Layout::new(&document);
-        assert_eq!(
-            layout.visual_copy_text(span(source, source), true, true),
-            "title\n\nlast\n"
-        );
-    }
-
-    #[test]
-    fn paragraph_breaks_entities_and_graphemes_are_not_screen_rows_or_markdown_source() {
-        let source = "日本 **e**\u{301} &amp;\n続き  \n別行\n\n最終";
-        let document = TuiMarkdown.render(source, 5);
-        for width in [5, 80] {
-            let layout = Layout::at_width(&document, width);
-            assert_eq!(
-                layout.visual_copy_text(span(source, source), false, false),
-                "日本 e\u{301} & 続き\n別行\n\n最終"
-            );
-            assert_eq!(
-                layout.visual_copy_text(span(source, "e**\u{301}"), false, false),
-                "e\u{301}"
-            );
-            assert_eq!(
-                layout.visual_copy_text(span(source, "最終"), true, false),
-                "最終"
-            );
-        }
-    }
-
-    #[test]
-    fn quoted_fenced_code_keeps_empty_lines() {
-        let source = "> ```\n> A\n>\n> B\n> ```";
-        let document = TuiMarkdown.render(source, 12);
-        let layout = Layout::new(&document);
-        assert_eq!(
-            layout.visual_copy_text(span(source, "A\n>\n> B"), false, false),
-            "A\n\nB"
-        );
-    }
-
-    #[test]
-    fn blank_quoted_paragraphs_are_separators_not_copyable_prefixes() {
-        let source = "> first\n>\n> second\n";
-        let document = TuiMarkdown.render(source, 20);
-        let layout = Layout::new(&document);
-        assert_eq!(
-            layout.visual_copy_text(span(source, source), true, true),
-            "first\n\nsecond\n"
-        );
-    }
-
-    #[test]
-    fn fenced_code_keeps_literal_indent_blank_lines_and_whitespace_only_selections() {
-        let source = "```text\r\n\tfirst\r\n\r\n  last\r\n```";
-        let document = TuiMarkdown.render(source, 5);
-        let layout = Layout::new(&document);
-        assert_eq!(
-            layout.visual_copy_text(span(source, source), false, false),
-            "    first\n\n  last"
-        );
-        assert_eq!(
-            layout.visual_copy_text(span(source, "  "), false, false),
-            "  "
-        );
-        assert_eq!(
-            layout.visual_copy_text(span(source, "\tfirst\r\n"), true, true),
-            "    first\n"
-        );
-    }
-
-    #[test]
-    fn images_copy_only_the_visible_caption_or_rendered_code() {
-        let source = "![Caption](one.png)\n\n![](two.png)\n\n```mermaid\nflowchart TD\n```";
-        let resources = TuiMarkdown.resources(source);
-        for (mode, diagram, images, expected_code) in [
-            (ImageMode::Text, None, vec![None, None], "flowchart TD"),
-            (
-                ImageMode::Kitty {
-                    cell_width: 10,
-                    cell_height: 20,
-                },
-                Some(2),
-                vec![Some(image::DynamicImage::new_rgb8(10, 40)); 3],
-                "",
-            ),
-        ] {
-            let doc = TuiMarkdown.render_with_diagrams(source, 20, &resources, &[(0, diagram)]);
-            let layout = Layout::with_images(&doc, 20, &images, mode);
-            for (part, expected) in [
-                ("![Caption](one.png)", "Caption"),
-                ("![](two.png)", ""),
-                ("flowchart TD", expected_code),
-            ] {
-                assert_eq!(
-                    layout.visual_copy_text(span(source, part), false, false),
-                    expected
-                );
-            }
-        }
-    }
 }

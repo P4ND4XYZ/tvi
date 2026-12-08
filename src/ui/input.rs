@@ -136,6 +136,11 @@ const MARKDOWN_BINDINGS: &[(&[Chord], Action)] = &[
         &[Chord::plain(Char('D'))],
         Action::DeleteSourceLine(LineDelete::ToEnd),
     ),
+    (
+        &[Chord::plain(Char('y')), Chord::plain(Char('y'))],
+        Action::YankLine,
+    ),
+    (&[Chord::plain(Char('p'))], Action::PutSource),
     (&[Chord::plain(Char('u'))], Action::UndoEdit),
     (
         &[Chord::plain(Char('h'))],
@@ -182,7 +187,7 @@ const MARKDOWN_BODY_BINDINGS: &[(&[Chord], Action)] = &[
 ];
 
 const MARKDOWN_VISUAL_BINDINGS: &[(&[Chord], Action)] = &[
-    (&[Chord::plain(Char('y'))], Action::CopyVisual),
+    (&[Chord::plain(Char('y'))], Action::YankVisual),
     (&[Chord::plain(Char('x'))], Action::DeleteSource),
 ];
 
@@ -1268,11 +1273,11 @@ mod tests {
     }
 
     #[test]
-    fn copy_is_only_bound_in_markdown_visual_mode() {
+    fn single_y_yanks_only_in_markdown_visual_mode() {
         let map = Keymap::default();
         let key = KeyEvent::new(Char('y'), KeyModifiers::NONE);
         for (mode, expected) in [
-            (Mode::Visual, Some(Action::CopyVisual)),
+            (Mode::Visual, Some(Action::YankVisual)),
             (Mode::Normal, None),
             (Mode::Command, Some(Action::Insert('y'))),
             (Mode::Search(Direction::Forward), Some(Action::Insert('y'))),
@@ -1285,6 +1290,35 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn normal_register_keys_allow_lua_overrides() -> Result<(), String> {
+        let mut map = Keymap::default();
+        let mut input = Input::default();
+        let key = |ch| KeyEvent::new(Char(ch), KeyModifiers::NONE);
+        assert_eq!(input.action(key('y'), Mode::Normal, false), None);
+        assert_eq!(
+            input.action(key('y'), Mode::Normal, false),
+            Some(Action::YankLine)
+        );
+        assert_eq!(
+            input.action(key('p'), Mode::Normal, false),
+            Some(Action::PutSource)
+        );
+        assert_eq!(input.action(key('p'), Mode::Visual, false), None);
+
+        map.register(KeymapMode::Normal, "yy", 1, None)?;
+        map.register(KeymapMode::Normal, "p", 2, None)?;
+        for (ch, expected) in [('y', None), ('y', Some(1)), ('p', Some(2))] {
+            assert_eq!(
+                input
+                    .dispatch(key(ch), Mode::Normal, false, &map)
+                    .map(|d| d.action),
+                expected.map(InputAction::Lua)
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1304,7 +1338,7 @@ mod tests {
         assert_eq!(press(&mut input, &map), None);
         assert_eq!(
             input.expire_at(start + SEQUENCE_TIMEOUT).map(|d| d.action),
-            Some(InputAction::Builtin(Action::CopyVisual)),
+            Some(InputAction::Builtin(Action::YankVisual)),
         );
 
         map.register(KeymapMode::Visual, "y", 2, None)?;

@@ -439,15 +439,6 @@ impl ViewRows for Layout<'_> {
         Layout::selection_matches(self, query)
     }
 
-    fn visual_copy_text(
-        &self,
-        selection: crate::markdown::SourceSpan,
-        linewise: bool,
-        trailing_newline: bool,
-    ) -> String {
-        Layout::visual_copy_text(self, selection, linewise, trailing_newline)
-    }
-
     fn cursor_grid(&self) -> Option<&CursorGrid> {
         self.cursor.as_ref()
     }

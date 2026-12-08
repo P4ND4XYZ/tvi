@@ -32,7 +32,6 @@ use crate::app::vcs_diff::Snapshot as DiffSnapshot;
 #[cfg(test)]
 use crate::images;
 
-mod clipboard;
 #[cfg(test)]
 #[path = "ui/tests/diff_view.rs"]
 mod diff_view;
@@ -45,8 +44,6 @@ const BODY_VIEW: u64 = 1;
 
 struct Session {
     app: App,
-    clipboard: Box<dyn clipboard::ClipboardWriter>,
-    copy_error: Option<String>,
     floats: Floats,
     image_mode: ImageMode,
     renderer: Option<crate::mermaid::Mermaid>,
@@ -103,8 +100,6 @@ impl Session {
     ) -> Self {
         Self {
             app,
-            clipboard: Box::new(clipboard::SystemClipboard::default()),
-            copy_error: None,
             floats: Floats::default(),
             image_mode,
             renderer,
@@ -147,10 +142,7 @@ impl Session {
             self.app.refuse_read_only_edit();
             return;
         }
-        if action == Action::CopyVisual {
-            if self.app.mode() == Mode::Visual && !self.app.help_open() {
-                self.copy_visual(rows);
-            }
+        if action == Action::PutSource && self.edit_files.modal() {
             return;
         }
         let epoch = self.app.display_epoch();
@@ -225,35 +217,6 @@ impl Session {
             self.app.apply(action, rows, "");
         }
         true
-    }
-
-    fn copy_visual(&mut self, rows: &impl ViewRows) {
-        let Some(markdown) = self.app.document().markdown() else {
-            return;
-        };
-        let linewise = self.app.visual_line();
-        let text = self.app.visual_source().map_or_else(String::new, |span| {
-            let trailing_newline =
-                linewise && markdown.text().as_bytes()[..span.end].ends_with(b"\n");
-            rows.visual_copy_text(span, linewise, trailing_newline)
-        });
-        let result = if text.is_empty() {
-            Err("コピーできる本文がありません".into())
-        } else {
-            self.clipboard.write_text(&text)
-        };
-        match result {
-            Ok(()) => {
-                if let Some(error) = self.copy_error.take() {
-                    self.app.clear_notice_if(&error);
-                }
-                self.app.leave_visual();
-            }
-            Err(reason) => {
-                self.copy_error = Some(reason.clone());
-                self.app.set_notice(reason);
-            }
-        }
     }
 
     fn clear_markdown(&mut self) {
@@ -1638,7 +1601,6 @@ mod tests {
     mod markdown_edit;
     mod process_fixture;
     mod vcs_diff;
-    mod visual_copy;
 
     struct Scratch(PathBuf);
 
@@ -2056,7 +2018,8 @@ mod tests {
         assert!(send(F(2)));
         expect_notice("1,1");
         assert!(!send(Char('y')));
-        assert!(!send(Char('y')));
+        assert!(send(Char('y')));
+        assert_eq!(session.borrow().app.mode(), Mode::Normal);
         expect_notice("1,1");
         for prompt in [':', '/'] {
             assert!(send(Char(prompt)));

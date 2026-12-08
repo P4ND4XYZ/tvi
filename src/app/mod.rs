@@ -3,6 +3,7 @@ mod cursor;
 mod document;
 pub(crate) mod edit;
 mod editing;
+mod register;
 mod search;
 #[cfg(test)]
 mod test_support;
@@ -68,7 +69,9 @@ pub enum Action {
     FindCharacter { direction: Direction, target: char },
     StartVisual,
     StartVisualLine,
-    CopyVisual,
+    YankVisual,
+    YankLine,
+    PutSource,
     StartInsert(edit::InsertKind),
     InsertMove(edit::CaretMotion),
     DeleteSource,
@@ -90,7 +93,11 @@ impl Action {
     pub(crate) fn is_source_edit(self) -> bool {
         matches!(
             self,
-            Self::StartInsert(_) | Self::DeleteSource | Self::DeleteSourceLine(_) | Self::UndoEdit
+            Self::StartInsert(_)
+                | Self::DeleteSource
+                | Self::DeleteSourceLine(_)
+                | Self::UndoEdit
+                | Self::PutSource
         )
     }
 }
@@ -104,7 +111,8 @@ pub struct App {
     // Unlike Document::id, this changes on history restore, not on reload.
     display_epoch: u64,
     edit_revision: u64,
-    edited_position: Option<usize>,
+    register: Option<register::Register>,
+    edited_position: Option<EditedPosition>,
     history: Vec<HistoryEntry>,
     mode: Mode,
     prompt: String,
@@ -114,6 +122,11 @@ pub struct App {
     cursor: cursor::Cursor,
     help: bool,
     quit: bool,
+}
+
+struct EditedPosition {
+    byte: usize,
+    prefer_source_line: bool,
 }
 
 struct HistoryEntry {
@@ -181,16 +194,6 @@ pub trait ViewRows {
     /// A displayed row's original line anchor, independent of any text cell.
     fn source_line_anchor_at(&self, _row: usize) -> Option<usize> {
         None
-    }
-
-    /// 選択された本文を折り返し前の順序で返す。本文がないビューでは空。
-    fn visual_copy_text(
-        &self,
-        _selection: crate::markdown::SourceSpan,
-        _linewise: bool,
-        _trailing_newline: bool,
-    ) -> String {
-        String::new()
     }
 
     fn body_search_text(&self) -> &str {
@@ -348,6 +351,7 @@ impl App {
             source_position: None,
             display_epoch: 0,
             edit_revision: 0,
+            register: None,
             edited_position: None,
             history: Vec::new(),
             mode: Mode::Normal,
@@ -405,6 +409,8 @@ impl App {
                 line_target: self.viewport.line_target.and_then(&source_at),
                 cursor: self
                     .edited_position
+                    .as_ref()
+                    .map(|position| position.byte)
                     .or_else(|| self.cursor_source().map(|span| span.start)),
                 search: self
                     .document
@@ -621,8 +627,8 @@ impl App {
         self.viewport.reflow(rows, height);
         if height != 0
             && let Some(grid) = rows.cursor_grid()
-            && let Some(at) = self.edited_position.take()
-            && let Some(cell) = grid.nearest_source(at)
+            && let Some(position) = self.edited_position.take()
+            && let Some(cell) = self.edited_cursor(grid, position)
         {
             self.place_edited_cursor(rows, cell);
         }
@@ -631,6 +637,21 @@ impl App {
         if !self.viewport.follows_diff_change() && !self.diff_cursor_detached() {
             self.sync_cursor(rows);
         }
+    }
+
+    fn edited_cursor(&self, grid: &CursorGrid, position: EditedPosition) -> Option<CursorCell> {
+        let nearest = grid.nearest_source(position.byte)?;
+        if position.prefer_source_line {
+            // Markdown can hide the inserted byte (e.g. the opening **).
+            // Prefer a cell on the inserted line over a closer previous line.
+            let line = self.document.markdown()?.source_line(position.byte);
+            if !(line.start..line.end).contains(&nearest.source.start)
+                && let Some(cell) = grid.on_source_line(line.start, line.end)
+            {
+                return Some(cell);
+            }
+        }
+        Some(nearest)
     }
 
     #[cfg(test)]
@@ -666,6 +687,8 @@ impl App {
             {
                 self.begin_visual(rows, action == Action::StartVisualLine);
             }
+            (Mode::Normal, Action::YankLine) => self.yank_line(rows),
+            (Mode::Visual, Action::YankVisual) => self.yank_visual(),
             (Mode::Visual, Action::Cancel) => {
                 self.leave_visual();
             }

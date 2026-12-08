@@ -293,6 +293,9 @@ impl App {
     }
 
     pub(super) fn begin_visual(&mut self, rows: &impl ViewRows, line: bool) {
+        if self.diff_cursor_detached() {
+            return;
+        }
         self.sync_cursor(rows);
         if let Some(cell) = rows.cursor_grid().and_then(|grid| self.cursor_cell(grid))
             && let Some(markdown) = self.document.markdown()
@@ -713,7 +716,9 @@ mod tests {
                 assert_eq!(cell.source.start, head);
                 assert_eq!(app.viewport.top, cell.row);
                 assert_eq!(
-                    layout.visual_copy_text(app.visual_source().unwrap(), false, false),
+                    ViewRows::selection_query(&layout, app.visual_source().unwrap(), false)
+                        .unwrap()
+                        .0,
                     selection
                 );
             }

@@ -434,28 +434,15 @@ mod tests {
     }
 
     #[test]
-    fn raw_copy_and_selection_search_keep_tabs_crlf_and_markdown() {
+    fn raw_selection_search_keeps_tabs_crlf_and_markdown() {
         let raw = "**e\u{301}**\t\r\n\r\n[Z](here)\r\n";
         for width in [0, 1, 40] {
             let layout = Layout::from_source(Arc::new(raw.to_owned()), width);
             assert_eq!(layout.body_search_text(), raw);
-            let all = SourceSpan {
-                start: 0,
-                end: raw.len(),
-            };
             let middle = SourceSpan {
                 start: 2,
                 end: raw.find(']').unwrap(),
             };
-            assert_eq!(
-                layout.visual_copy_text(middle, false, false),
-                "e\u{301}**\t\r\n\r\n[Z"
-            );
-            assert_eq!(layout.visual_copy_text(all, true, true), raw);
-            assert_eq!(
-                layout.visual_copy_text(all, true, false),
-                "**e\u{301}**\t\r\n\r\n[Z](here)"
-            );
             assert_eq!(
                 layout.selection_query(middle, false),
                 Some(("e\u{301}**\t\r\n\r\n[Z".into(), middle.start..middle.end))
