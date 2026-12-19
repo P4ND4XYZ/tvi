@@ -54,18 +54,12 @@ fn file_identity(file: &File, _: &Metadata) -> io::Result<FileIdentity> {
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "std does not expose Windows file identity, streams or ACLs"
+    reason = "std does not expose Windows file identity or streams"
 )]
 mod windows_file {
     use std::{ffi::c_void, os::windows::io::AsRawHandle as _};
 
-    use windows_sys::Win32::{
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE},
-        Security::{
-            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetKernelObjectSecurity,
-            LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        },
-    };
+    use windows_sys::Win32::Foundation::HANDLE;
 
     use super::{File, FileIdentity, io};
 
@@ -130,47 +124,6 @@ mod windows_file {
                 "cannot replace a file with alternate streams",
             ))
         }
-    }
-
-    pub(super) fn security(file: &File) -> io::Result<Vec<u32>> {
-        let selection = OWNER_SECURITY_INFORMATION
-            | GROUP_SECURITY_INFORMATION
-            | DACL_SECURITY_INFORMATION
-            | LABEL_SECURITY_INFORMATION;
-        let mut len = 0;
-        // SAFETY: this size query passes a null zero-length buffer and writable output size.
-        let result = unsafe {
-            GetKernelObjectSecurity(
-                file.as_raw_handle(),
-                selection,
-                std::ptr::null_mut(),
-                0,
-                &raw mut len,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::other("empty file security descriptor"));
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error().map(i32::cast_unsigned) != Some(ERROR_INSUFFICIENT_BUFFER) {
-            return Err(error);
-        }
-        // Align the buffer for SECURITY_DESCRIPTOR_RELATIVE.
-        let mut words = vec![0_u32; (len as usize).div_ceil(4)];
-        // SAFETY: data is aligned and writable for len bytes, and the handle is live.
-        if unsafe {
-            GetKernelObjectSecurity(
-                file.as_raw_handle(),
-                selection,
-                words.as_mut_ptr().cast(),
-                len,
-                &raw mut len,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(words)
     }
 }
 
@@ -330,15 +283,8 @@ fn changed_version(path: &Path) -> io::Result<WriteResult> {
 }
 
 #[cfg(windows)]
-fn check_replacement_metadata(destination: &File, replacement: &File) -> io::Result<()> {
-    windows_file::check_streams(destination)?;
-    if windows_file::security(destination)? != windows_file::security(replacement)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cannot preserve file access controls",
-        ));
-    }
-    Ok(())
+fn check_replacement_metadata(destination: &File, _: &File) -> io::Result<()> {
+    windows_file::check_streams(destination)
 }
 
 #[cfg(target_os = "linux")]
